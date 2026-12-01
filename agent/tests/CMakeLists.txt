@@ -483,8 +483,12 @@ gtest_discover_tests(SyncErrorBusNameTest)
 # Hardware smoke (env-gated; skipped without LIBRESCRS_HW). Not committed yet —
 # the start of the HW-validation increment.
 add_executable(SignHwSmokeTest SignHwSmokeTest.cpp)
+# The system libcrypto is this test's own: it checks the card's RSA-PSS
+# signature with something other than the code that produced it.
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 target_link_libraries(SignHwSmokeTest PRIVATE
     LibreLinuxAgentCore
+    OpenSSL::Crypto
     GTest::gtest
     GTest::gtest_main)
 gtest_discover_tests(SignHwSmokeTest)

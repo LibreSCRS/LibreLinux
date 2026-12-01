@@ -452,6 +452,21 @@ bool ManagerObject::LoginState(const sdbus::ObjectPath& reader)
     return m_pkcs11->loginActive(reader, resolveCaller(callerBusName(), callerLabel()));
 }
 
+std::vector<std::string> ManagerObject::PssCertificates(const sdbus::ObjectPath& reader)
+{
+    if (!m_pkcs11) {
+        throw sdbus::Error{sdbus::Error::Name{kErrInternalPkcs11}, "PKCS#11 surface not wired"};
+    }
+    auto certIds = m_pkcs11->pssCertificates(reader, resolveCaller(callerBusName(), callerLabel()));
+    if (!certIds) {
+        // The broker's own refusals, by the names every other method here
+        // gives them: a client tells "no card" from "no read of it on record".
+        throw sdbus::Error{sdbus::Error::Name{syncErrorBusName(toSyncError(certIds.error()))},
+                           "pkcs11 operation failed"};
+    }
+    return std::move(*certIds);
+}
+
 void ManagerObject::SignRaw(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
                             std::string certId, std::string mech, std::vector<std::uint8_t> input)
 {

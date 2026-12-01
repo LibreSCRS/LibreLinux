@@ -161,7 +161,87 @@ As always, the agent prompter is the only PIN sink
 (`CKF_PROTECTED_AUTHENTICATION_PATH`): never feed a placeholder PIN through the
 module — a wrong signing PIN risks an irreversible NAM lockout.
 
-## 7. Recorded HW-empirical items (fill in on a real run)
+## 7. RSA-PSS — the mechanism list, a signature, and TLS 1.3
+
+The module offers `CKM_RSA_PKCS_PSS` on a token that holds an RSA key the agent
+signs RSASSA-PSS with. Which keys those are is the agent's answer, taken from
+the last read of the card; a card that hashes the message itself (a card that
+asks for its CAN, the NAM section above) has none. The input is always a
+**digest the caller computed**; the combined mechanisms that hash the message
+(`CKM_SHA256_RSA_PKCS_PSS` and its siblings) are not offered.
+
+**The mechanism list.** With a card whose key signs RSA-PSS in the reader:
+
+```bash
+pkcs11-tool --module /usr/lib/pkcs11/librescrs-pkcs11-agent.so -M
+```
+
+**Expected:** `RSA-PKCS-PSS` is listed for that slot, with `sign` and `hw`, next
+to `RSA-PKCS`; it is absent for a slot whose card has no such key. Run the
+command ten times, taking the card out and putting it back in between: the
+line must be there **every** time. A line that comes and goes means the module
+took "the agent does not know yet" for an answer.
+
+**A signature, checked strictly.** Sign a SHA-256 digest and verify it with
+`openssl`, pinning the salt length to the digest's:
+
+```bash
+M=/usr/lib/pkcs11/librescrs-pkcs11-agent.so
+pkcs11-tool --module "$M" --read-object --type cert --id <id> -o cert.der
+openssl x509 -inform DER -in cert.der -pubkey -noout > pub.pem
+printf 'pkcs11-smoke' > msg.bin
+openssl dgst -sha256 -binary msg.bin > digest.bin
+
+pkcs11-tool --module "$M" --login --sign --id <id> \
+    -m RSA-PKCS-PSS --hash-algorithm SHA256 --mgf MGF1-SHA256 --salt-len -1 \
+    -i digest.bin -o sig.bin
+
+openssl pkeyutl -verify -pubin -inkey pub.pem -in digest.bin -sigfile sig.bin \
+    -pkeyopt digest:sha256 -pkeyopt rsa_padding_mode:pss \
+    -pkeyopt rsa_pss_saltlen:digest -pkeyopt rsa_mgf1_md:sha256
+```
+
+`--salt-len -1` is `pkcs11-tool`'s spelling of "as long as the digest". The
+token has a protected authentication path, so `--login` makes `pkcs11-tool`
+log in without asking for a PIN itself: the **agent prompter** asks, once.
+**Expected:** `Signature Verified Successfully`. Then the control that shows
+the check reads the salt: the same `openssl` command with `rsa_pss_saltlen:0`
+must **fail**. Repeat with `SHA384` / `MGF1-SHA384` and `SHA512` /
+`MGF1-SHA512` (a digest of the matching hash, and the matching `digest:` and
+`rsa_mgf1_md:` each time).
+
+The module takes exactly those three parameter sets. Anything else — another
+hash, a salt of another length, an MGF over a different hash — is refused with
+`CKR_MECHANISM_PARAM_INVALID` before the agent is asked and before any PIN
+prompt; try `--salt-len 0` to see it.
+
+**Firefox over TLS 1.3.** TLS 1.3 has no PKCS#1 v1.5 client signature, so a
+client certificate with an RSA key is usable there only through RSA-PSS. Start
+a test server that insists on TLS 1.3 and asks for a client certificate, and
+watch **its** output:
+
+```bash
+openssl s_server -accept 4433 -tls1_3 -naccept 1 -Verify 1 \
+    -cert server.pem -key server.key -CAfile issuer.pem
+```
+
+`issuer.pem` is the issuer of the card's certificate. There is no `-www`: the
+evidence is what the server prints about the handshake, and the page never has
+to load. Open `https://localhost:4433/` in Firefox with the module loaded (the
+Firefox section above) and pick the card's certificate. **Expected:** the
+prompter asks for the PIN once, the handshake completes, and the server prints
+the client certificate and a line `Peer signature type: rsa_pss_rsae_sha256`
+(or `…_sha384` / `…_sha512`). Read it on the **server's** output: the client's own
+output has a line of the same shape that describes the server's signature. If
+Firefox never offers the card's certificate for this server while it does for
+a TLS 1.2 one, the token is not offering `RSA-PKCS-PSS`: go back to the
+mechanism list. A green `pkcs11-tool` run above does not stand in for this
+step; NSS reads the token its own way.
+
+**Result:** ___ (mechanism listed 10/10; three hashes verified, zero-salt
+control rejected; Firefox TLS 1.3 signature type) — date, card.
+
+## 8. Recorded HW-empirical items (fill in on a real run)
 
 Two questions could not be answered from the man pages / fake-agent suite and
 must be settled on hardware. **Record the verified answers in the knowledge-repo

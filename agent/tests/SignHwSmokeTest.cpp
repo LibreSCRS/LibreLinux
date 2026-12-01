@@ -15,6 +15,9 @@
 //   LIBRESCRS_CAN / LIBRESCRS_MRZ  PACE channel secret (low-secrecy, no lockout)
 //   LIBRESCRS_SIGN_READER=<substr> sign phase only: pick exactly one reader
 //   LIBRESCRS_SIGN_PIN=<pin>       sign phase only: that card's signing PIN
+// The RSA-PSS case signs a digest with the card's plugin directly and checks
+// the signature with the system libcrypto; it is skipped on a card with no key
+// that signs RSA-PSS.
 // Cert-read phase:  …  --gtest_filter='*CertRead*'   (no SIGN_* needed)
 // Sign phase:       …  --gtest_filter='*Sign*'       (after cert-read is clean)
 #include <LibreSCRS/Agent/presence/PluginCapabilityResolver.h>
@@ -29,10 +32,16 @@
 #include <LibreSCRS/Auth/PaceSecretKind.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPluginService.h>
+#include <LibreSCRS/Plugin/PinDeposit.h>
+#include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/MonitorService.h>
 #include <gtest/gtest.h>
+
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -41,6 +50,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -387,6 +397,129 @@ TEST(SignHwSmokeSign, SignFirstSigningCapableCert)
     }
     EXPECT_EQ(outcome.status, SignOutcome::Status::Ok) << "sign failed: " << outcome.msgFallback;
     EXPECT_FALSE(outcome.signedDocumentBytes.empty());
+}
+
+// ---- RSA-PSS over a digest, through the card's plugin (GUARDED; one attempt) ----
+//
+// What the agent runs for "rsa-pss-sha256": CardPlugin::sign with
+// RSA_PSS_SHA256 over a SHA-256 digest computed here. The signature must verify
+// as RSASSA-PSS with MGF1 over SHA-256 and a salt exactly as long as the
+// digest, and must NOT verify when the check pins a zero-length salt -- that is
+// what shows the check reads the salt. Same reader targeting and
+// irreversible-lockout discipline as the signature above.
+
+namespace {
+
+// 1 = accepted, 0 = rejected, negative = the check itself could not run.
+int verifyRsaPssSha256(EVP_PKEY* key, int saltLength, std::span<const std::uint8_t> digest,
+                       std::span<const std::uint8_t> signature)
+{
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(key, nullptr);
+    if (ctx == nullptr) {
+        return -1;
+    }
+    int verdict = -1;
+    if (EVP_PKEY_verify_init(ctx) > 0 && EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) > 0 &&
+        EVP_PKEY_CTX_set_signature_md(ctx, EVP_sha256()) > 0 && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, EVP_sha256()) > 0 &&
+        EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, saltLength) > 0) {
+        verdict = EVP_PKEY_verify(ctx, signature.data(), signature.size(), digest.data(), digest.size());
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return verdict;
+}
+
+} // namespace
+
+TEST(SignHwSmokeSign, SignRsaPssOverADigestVerifiesWithTheSaltPinned)
+{
+    if (!hwEnabled()) {
+        GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
+    }
+    const auto pin = env("LIBRESCRS_SIGN_PIN");
+    if (!pin) {
+        GTEST_SKIP() << "set LIBRESCRS_SIGN_PIN to attempt a signature (PIN-free cert-read runs without it)";
+    }
+    SKIP_IF_PIN_FAILED();
+    const auto target = env("LIBRESCRS_SIGN_READER");
+    ASSERT_TRUE(target.has_value()) << "set LIBRESCRS_SIGN_READER (reader-name substring) to pick the card to sign";
+
+    auto svc = pluginService();
+    auto readers = attachedReaders();
+    ASSERT_TRUE(readers.has_value());
+    std::string readerName;
+    for (const auto& r : *readers) {
+        if (r.find(*target) != std::string::npos) {
+            readerName = r;
+            break;
+        }
+    }
+    ASSERT_FALSE(readerName.empty()) << "no reader matches LIBRESCRS_SIGN_READER=" << *target;
+
+    auto opened = LibreSCRS::SmartCard::CardSession::open(readerName);
+    ASSERT_TRUE(opened.has_value()) << "open failed: " << (opened ? "" : opened.error().userMessage.defaultText);
+    auto session = std::make_shared<LibreSCRS::SmartCard::CardSession>(std::move(*opened));
+    session->setCredentialProvider(envProvider());
+    const auto atr = session->atr();
+
+    // The first key a candidate plugin says it signs RSA-PSS with. No secret
+    // is presented to find it.
+    std::shared_ptr<LibreSCRS::Plugin::CardPlugin> signPlugin;
+    LibreSCRS::Plugin::CertificateData signCert;
+    for (const auto& cand : svc->findAllCandidates(atr, *session)) {
+        if (!cand) {
+            continue;
+        }
+        for (auto& cert : cand->readCertificates(*session)) {
+            if (cert.canSignPss && cert.keyFID.has_value()) {
+                signPlugin = cand;
+                signCert = std::move(cert);
+                break;
+            }
+        }
+        if (signPlugin) {
+            break;
+        }
+    }
+    if (!signPlugin) {
+        GTEST_SKIP() << "no key on the card in " << readerName << " signs RSA-PSS";
+    }
+
+    // Owned for the whole case: a fatal assertion below leaves through it.
+    const unsigned char* derCursor = signCert.derBytes.data();
+    const std::unique_ptr<X509, decltype(&X509_free)> certificate{
+        d2i_X509(nullptr, &derCursor, static_cast<long>(signCert.derBytes.size())), &X509_free};
+    ASSERT_NE(certificate.get(), nullptr) << "the card's certificate does not parse";
+    EVP_PKEY* publicKey = X509_get0_pubkey(certificate.get()); // owned by the certificate
+
+    const std::vector<std::uint8_t> message = {'h', 'w', '-', 's', 'm', 'o', 'k', 'e', '-', 'p', 's', 's'};
+    std::vector<std::uint8_t> digest(32);
+    unsigned int digestLength = 0;
+    ASSERT_EQ(EVP_Digest(message.data(), message.size(), digest.data(), &digestLength, EVP_sha256(), nullptr), 1);
+    ASSERT_EQ(digestLength, digest.size());
+
+    std::printf("\n[sign-pss] reader=%s plugin=%s — ONE attempt\n", readerName.c_str(), signPlugin->pluginId().c_str());
+    LibreSCRS::Plugin::SignResult signed256;
+    {
+        // The PIN lives in the plugin for this one signature and no longer.
+        const LibreSCRS::Plugin::ScopedPinDeposit deposit{*signPlugin, *session, LibreSCRS::Secure::String{*pin}};
+        signed256 = signPlugin->sign(*session, *signCert.keyFID, digest,
+                                     LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256, LibreSCRS::CancelToken{});
+    }
+    std::printf("  sign outcome=%d bytes=%zu\n", static_cast<int>(signed256.outcome), signed256.signature.size());
+    if (!signed256.ok()) {
+        // Any failure of a signature under a PIN ends the run: the next
+        // attempt could be the one that blocks the card.
+        g_pinFailed = true;
+        FAIL() << "RSA-PSS signature failed on " << readerName << " (outcome " << static_cast<int>(signed256.outcome)
+               << ") — ABORTING (counter preserved)";
+    }
+
+    EXPECT_EQ(signed256.signature.size(), static_cast<std::size_t>(EVP_PKEY_get_size(publicKey)))
+        << "an RSA signature is as long as the modulus";
+    EXPECT_EQ(verifyRsaPssSha256(publicKey, RSA_PSS_SALTLEN_DIGEST, digest, signed256.signature), 1)
+        << "the signature must verify with the salt pinned to the digest's length";
+    EXPECT_EQ(verifyRsaPssSha256(publicKey, 0, digest, signed256.signature), 0)
+        << "a check that pins a zero-length salt must reject it";
 }
 
 // ---- PHASE 2b: B-T (single RFC-3161 timestamp) with a real TSA ----

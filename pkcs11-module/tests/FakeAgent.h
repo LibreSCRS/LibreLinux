@@ -4,7 +4,7 @@
 // Test-only fake librescrs-agent on a private session bus. Hosts:
 //   - built-in ObjectManager on /org/librescrs/Agent
 //   - org.librescrs.Agent.Pkcs11_1 (CertDer/PublicKey/EcPublicKey/Login/Logout/
-//     SignRaw/Decrypt/Derive)
+//     LoginState/PssCertificates/SignRaw/Decrypt/Derive)
 //   - a Reader1 child + (when hasCard) a Card1 child with ReadCertificates that
 //     emits Certificates1.Result then Operation1.Finished(Ok) BEFORE it replies
 //     -- what the agent does for a read it answers from its cache -- and keeps
@@ -124,6 +124,12 @@ public:
                             })
                             .withInputParamNames("reader")
                             .withOutputParamNames("active"),
+                        sdbus::registerMethod("PssCertificates")
+                            .implementedAs([this](sdbus::ObjectPath) -> std::vector<std::string> {
+                                return m_signsRsaPss ? std::vector<std::string>{kCertId} : std::vector<std::string>{};
+                            })
+                            .withInputParamNames("reader")
+                            .withOutputParamNames("certIds"),
                         sdbus::registerMethod("EcPublicKey")
                             .implementedAs(
                                 [](sdbus::ObjectPath, std::string)
@@ -261,6 +267,11 @@ public:
     {
         m_alwaysAuthenticate = on;
     }
+    // Name the served certificate's key as one the agent signs RSA-PSS with.
+    void serveRsaPssKey()
+    {
+        m_signsRsaPss = true;
+    }
     // The served certificate's key facts, in the agent's own wire words: the
     // card's key ID, the family token ("RSA", "EC", "OTHER"), the size and
     // whether the agent derives with it.
@@ -383,6 +394,7 @@ private:
     std::string m_subjectCn;
     bool m_noCertificate = false;
     bool m_alwaysAuthenticate = false;
+    bool m_signsRsaPss = false;
     bool m_signingCapable = true;
     std::uint32_t m_keyUsageBits = 0x0C; // keyEncipherment | dataEncipherment
     std::vector<std::uint8_t> m_keyId{0x01};

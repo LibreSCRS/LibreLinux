@@ -28,6 +28,7 @@
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
+#include <LibreSCRS/Agent/value/CertSnapshot.h>
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
@@ -694,6 +695,131 @@ TEST(DBusService, Pkcs11LoginStateIsServed)
     EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.LoginState", "dbus-login-state", loginState), "");
     EXPECT_TRUE(answered);
     EXPECT_FALSE(active);
+}
+
+// SignRaw takes the RSA-PSS tokens: one gets past the mechanism gate to the
+// broker (UnknownCard on a card-less reader), while a token of the same shape
+// for a hash the agent does not pad for is refused like any unknown one.
+TEST(DBusService, Pkcs11SignRawTakesTheRsaPssTokens)
+{
+    const auto signWith = [](const char* mech) {
+        return [mech](sdbus::IProxy& proxy) {
+            std::vector<std::uint8_t> signature;
+            proxy.callMethod("SignRaw")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"}, std::string{mech},
+                               std::vector<std::uint8_t>(32, 0x5A))
+                .storeResultsTo(signature);
+        };
+    };
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.SignPss256", "dbus-sign-pss-256", signWith("rsa-pss-sha256")),
+              "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.SignPss384", "dbus-sign-pss-384", signWith("rsa-pss-sha384")),
+              "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.SignPss512", "dbus-sign-pss-512", signWith("rsa-pss-sha512")),
+              "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.SignPss1", "dbus-sign-pss-1", signWith("rsa-pss-sha1")),
+              "org.librescrs.Agent.Error.InvalidRequest");
+}
+
+// PssCertificates on a reader with no card: the broker's UnknownCard, by name.
+TEST(DBusService, Pkcs11PssCertificatesOfAReaderWithNoCardIsUnknownCard)
+{
+    const auto pssCertificates = [](sdbus::IProxy& proxy) {
+        std::vector<std::string> certIds;
+        proxy.callMethod("PssCertificates")
+            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+            .withArguments(sdbus::ObjectPath{kCardlessReader})
+            .storeResultsTo(certIds);
+    };
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.PssNoCard", "dbus-pss-no-card", pssCertificates),
+              "org.librescrs.Agent.Error.UnknownCard");
+}
+
+// PssCertificates answers from the agent's record of the card's last completed
+// read, and only from it. With no record the agent does not know, which is
+// CommunicationError -- not KeyNotFound, and not an empty answer. With one, the
+// answer is the certIds whose key signs RSA-PSS; an empty answer is a record
+// that holds no such key. The caller never logged in: there is no lease to ask
+// for.
+TEST(DBusService, Pkcs11PssCertificatesAnswersFromTheRecordOfTheLastRead)
+{
+    constexpr const char* kService = "org.librescrs.Agent.Test.PssRecord";
+    std::shared_ptr<sdbus::IConnection> serverConn = sdbus::createSessionBusConnection();
+    ASSERT_NE(serverConn, nullptr);
+    serverConn->requestName(sdbus::ServiceName{kService});
+
+    FakeResolver resolver;
+    AllowAllAuthorizer authz;
+    auto prompter = std::make_shared<NopPrompter>();
+    BusExporter exporter(*serverConn);
+    AgentCore core(resolver, authz, prompter, testCfgDir("dbus-pss-record") / "agent.conf",
+                   testCfgDir("dbus-pss-record") / "cache", makeResolveReaderCard(exporter),
+                   makeResolveCardKey(exporter));
+    exporter.observePresenceFrom(core.objectRegistry());
+    AgentFrontend frontend(exporter, serverConn, core, "t");
+
+    core.presenceModel().onReaderAdded("R0");
+    core.presenceModel().onCardInserted("R0", {0x3B, 0x01});
+
+    serverConn->enterEventLoopAsync();
+
+    auto clientConn = sdbus::createSessionBusConnection();
+    clientConn->enterEventLoopAsync();
+    auto proxy = sdbus::createProxy(*clientConn, sdbus::ServiceName{kService}, sdbus::ObjectPath{kRootPath});
+
+    // The reader that holds the card, and the card's path: the key the agent
+    // records that card's reads under.
+    ManagedObjects managed;
+    proxy->callMethod("GetManagedObjects")
+        .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
+        .storeResultsTo(managed);
+    std::string readerPath;
+    std::string cardPath;
+    for (const auto& [path, ifaces] : managed) {
+        const auto reader = ifaces.find(kReader1Iface);
+        if (reader == ifaces.end() || !reader->second.at("HasCard").get<bool>()) {
+            continue;
+        }
+        readerPath = path;
+        cardPath = reader->second.at("Card").get<sdbus::ObjectPath>();
+    }
+    ASSERT_FALSE(readerPath.empty()) << "no reader with a card was exported";
+    ASSERT_FALSE(cardPath.empty());
+
+    // What the call answers: the certIds, or the error name it raised.
+    const auto ask = [&](std::vector<std::string>& certIds) -> std::string {
+        certIds.clear(); // the demarshaller appends
+        try {
+            proxy->callMethod("PssCertificates")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withArguments(sdbus::ObjectPath{readerPath})
+                .storeResultsTo(certIds);
+            return {};
+        } catch (const sdbus::Error& e) {
+            return e.getName();
+        }
+    };
+
+    std::vector<std::string> certIds;
+    EXPECT_EQ(ask(certIds), "org.librescrs.Agent.Error.CommunicationError")
+        << "no read of the card has completed: the agent does not know, and must say so";
+
+    CertSnapshot signsPss;
+    signsPss.certId = "signs-pss";
+    signsPss.canSignPss = true;
+    CertSnapshot other;
+    other.certId = "pkcs1-only";
+    core.cardReadCache().putCertificates(cardPath, {other, signsPss}, {});
+    EXPECT_EQ(ask(certIds), "");
+    EXPECT_EQ(certIds, std::vector<std::string>{"signs-pss"});
+
+    core.cardReadCache().putCertificates(cardPath, {other}, {});
+    EXPECT_EQ(ask(certIds), "") << "a record with no such key is an answer, not an error";
+    EXPECT_TRUE(certIds.empty());
+
+    clientConn->leaveEventLoop();
+    serverConn->leaveEventLoop();
 }
 
 TEST(DBusService, MultipleReadersAndCardsAllExported)

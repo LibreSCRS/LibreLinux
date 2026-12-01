@@ -18,6 +18,7 @@
 // NOT call OperationManager::recordSenderForTest -- the real wiring is
 // the contract under test.
 
+#include "AgentCoreSeams.h"
 #include "AllowAllAuthorizer.h" // test support: grants every action
 #include "TestAgentCore.h"
 #include <LibreSCRS/Agent/backend/Authorizer.h>
@@ -52,6 +53,8 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 
+#include <openssl/evp.h>
+#include <openssl/x509.h>
 #include <systemd/sd-event.h>
 
 #include <fcntl.h>
@@ -2219,4 +2222,262 @@ TEST(CardOperationsIntegration, APkiOnlyCardAsksForNoBackgroundRead)
     const auto out = insertIntoContactSlot(/*failFirst=*/0);
     ASSERT_TRUE(out.exported) << "the card must be exported within 5 s";
     EXPECT_EQ(out.backgroundRequests, 0U);
+}
+
+// ---------------------------------------------------------------------------
+// A read of the card's certificates and the question "which of them sign
+// RSA-PSS" meet in the agent's read cache, and each finds the card's entry by
+// a key this host hands it: the card object's own for the read, the reader's
+// current card for the question. Nothing ties the two but their being the same
+// string, so this drives both through the bus: a real ReadCertificates on the
+// card object the frontend published, then PssCertificates for its reader.
+// A host that keyed the two differently would answer the question with "no
+// read on record" for ever, and the module would never offer the mechanism.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kAgentServicePssRecord = "org.librescrs.Agent.Test.E2E.PssRecord";
+constexpr const char* kPkcs11Iface = "org.librescrs.Agent.Pkcs11_1";
+constexpr const char* kReader1Iface = "org.librescrs.Agent.Reader1";
+constexpr const char* kCommunicationError = "org.librescrs.Agent.Error.CommunicationError";
+
+// A self-signed certificate over a fresh RSA-2048 key; empty on failure.
+std::vector<std::uint8_t> mintRsaCertificate()
+{
+    std::vector<std::uint8_t> der;
+    EVP_PKEY* key = EVP_RSA_gen(2048);
+    X509* cert = X509_new();
+    X509_NAME* name = X509_NAME_new();
+    if (key != nullptr && cert != nullptr && name != nullptr) {
+        X509_set_version(cert, 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert), 0);
+        X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60 * 24);
+        X509_set_pubkey(cert, key);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("Pss Record"), -1,
+                                   -1, 0);
+        X509_set_issuer_name(cert, name);
+        X509_set_subject_name(cert, name);
+        if (X509_sign(cert, key, EVP_sha256()) > 0) {
+            unsigned char* encoded = nullptr;
+            const int length = i2d_X509(cert, &encoded);
+            if (length > 0) {
+                der.assign(encoded, encoded + length);
+            }
+            OPENSSL_free(encoded);
+        }
+    }
+    X509_NAME_free(name);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    return der;
+}
+
+// The agent's certId for @p der: lowercase-hex SHA-256 of the encoding.
+std::string certIdOf(const std::vector<std::uint8_t>& der)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_Digest(der.data(), der.size(), digest, &length, EVP_sha256(), nullptr) != 1) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    for (unsigned int i = 0; i < length; ++i) {
+        hex.push_back(kHex[digest[i] >> 4]);
+        hex.push_back(kHex[digest[i] & 0x0F]);
+    }
+    return hex;
+}
+
+// A PKI card whose one certificate the plugin signs RSA-PSS with.
+class PssCertPlugin final : public LibreSCRS::Plugin::CardPlugin
+{
+public:
+    explicit PssCertPlugin(std::vector<std::uint8_t> der) : m_der(std::move(der))
+    {
+        setIdentity("pss-cert-stub", 100);
+    }
+    LibreSCRS::Plugin::CardCapabilities capabilities() const override
+    {
+        return LibreSCRS::Plugin::CardCapabilities::PKI;
+    }
+    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
+    {
+        return {};
+    }
+    LibreSCRS::Auth::PreReadAuthMethod preReadAuth(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        return LibreSCRS::Auth::PreReadAuthMethod::None;
+    }
+
+protected:
+    std::vector<LibreSCRS::Plugin::CertificateData>
+    doReadCertificates(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        LibreSCRS::Plugin::CertificateData cert;
+        cert.derBytes = m_der;
+        cert.keyFID = std::uint16_t{0x9A};
+        cert.canSignPss = true;
+        return {cert};
+    }
+    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
+    {
+        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
+    }
+
+private:
+    std::vector<std::uint8_t> m_der;
+};
+
+class PssCertResolver final : public CapabilityResolver
+{
+public:
+    explicit PssCertResolver(std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin) : m_plugin(std::move(plugin))
+    {}
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>
+    resolvePlugin(std::span<const std::uint8_t>) const noexcept override
+    {
+        return m_plugin;
+    }
+    std::vector<std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>>
+    resolveCandidates(std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) override
+    {
+        return {m_plugin};
+    }
+
+private:
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> m_plugin;
+};
+
+} // namespace
+
+TEST(CardOperationsIntegration, ACertificateReadIsWhatTheRsaPssQuestionIsAnsweredFrom)
+{
+    const auto der = mintRsaCertificate();
+    ASSERT_FALSE(der.empty());
+    const std::string certId = certIdOf(der);
+    ASSERT_EQ(certId.size(), 64U);
+
+    std::shared_ptr<sdbus::IConnection> serverConn = sdbus::createSessionBusConnection();
+    ASSERT_NE(serverConn, nullptr) << "run under dbus-run-session";
+    serverConn->requestName(sdbus::ServiceName{kAgentServicePssRecord});
+
+    sd_event* ev = nullptr;
+    ASSERT_GE(sd_event_new(&ev), 0);
+    serverConn->attachSdEventLoop(ev);
+
+    {
+        auto poster = std::make_shared<EventLoopPoster>(ev);
+
+        PssCertResolver resolver{std::make_shared<PssCertPlugin>(der)};
+        auto prompter = std::make_shared<NopPrompter>();
+        AllowAllAuthorizer authz;
+        // The production composition: the broker finds a reader's card through
+        // the exporter's presence snapshot, and the frontend publishes the card
+        // object that launches the read.
+        BusExporter exporter(*serverConn);
+        exporter.attachLoopPoster(poster);
+        const auto dir = Testing::testCoreDir("pss-record-e2e");
+        AgentCore core(resolver, authz, prompter, dir / "agent.conf", dir / "cache", makeResolveReaderCard(exporter),
+                       makeResolveCardKey(exporter));
+        core.operationManager().setSessionFactoryForTest(fakeSessionFactory());
+        exporter.observePresenceFrom(core.objectRegistry());
+        AgentFrontend frontend(exporter, serverConn, core, "test");
+
+        core.presenceModel().onReaderAdded("R0");
+        core.presenceModel().onCardInserted("R0", {0x3B, 0x7F, 0x96, 0x00});
+
+        std::atomic<bool> stopLoop{false};
+        std::jthread loopThread([ev, &stopLoop] {
+            while (!stopLoop.load(std::memory_order_acquire)) {
+                sd_event_run(ev, 50'000); // 50 ms tick
+            }
+        });
+
+        auto client = sdbus::createSessionBusConnection();
+        ASSERT_NE(client, nullptr);
+        client->enterEventLoopAsync();
+        auto rootProxy = sdbus::createProxy(*client, sdbus::ServiceName{kAgentServicePssRecord},
+                                            sdbus::ObjectPath{"/org/librescrs/Agent"});
+
+        // The reader that holds the card and the card object, once the card is
+        // published with its PKI capability.
+        using ManagedObjects =
+            std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>>;
+        constexpr std::uint32_t kPki = static_cast<std::uint32_t>(LibreSCRS::Plugin::CardCapabilities::PKI);
+        std::string readerPath;
+        std::string cardPath;
+        for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+             cardPath.empty() && std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+            ManagedObjects managed;
+            rootProxy->callMethod("GetManagedObjects")
+                .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
+                .storeResultsTo(managed);
+            for (const auto& [path, ifaces] : managed) {
+                const auto reader = ifaces.find(kReader1Iface);
+                if (reader == ifaces.end() || !reader->second.at("HasCard").get<bool>()) {
+                    continue;
+                }
+                const sdbus::ObjectPath card = reader->second.at("Card").get<sdbus::ObjectPath>();
+                const auto published = managed.find(card);
+                if (published == managed.end() || !published->second.contains(kCard1Iface) ||
+                    (published->second.at(kCard1Iface).at("Capabilities").get<std::uint32_t>() & kPki) == 0) {
+                    continue;
+                }
+                readerPath = path;
+                cardPath = card;
+            }
+        }
+        ASSERT_FALSE(cardPath.empty()) << "the card must be published with its PKI capability within 5 s";
+
+        // What the question answers: the certIds, or the error name it raised.
+        const auto ask = [&](std::vector<std::string>& certIds) -> std::string {
+            certIds.clear(); // the demarshaller appends
+            try {
+                rootProxy->callMethod("PssCertificates")
+                    .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                    .withArguments(sdbus::ObjectPath{readerPath})
+                    .storeResultsTo(certIds);
+                return {};
+            } catch (const sdbus::Error& e) {
+                return e.getName();
+            }
+        };
+
+        std::vector<std::string> certIds;
+        EXPECT_EQ(ask(certIds), kCommunicationError) << "before any read the agent has no record of the card";
+
+        auto cardProxy =
+            sdbus::createProxy(*client, sdbus::ServiceName{kAgentServicePssRecord}, sdbus::ObjectPath{cardPath});
+        sdbus::ObjectPath opPath;
+        cardProxy->callMethod("ReadCertificates").onInterface(sdbus::InterfaceName{kCard1Iface}).storeResultsTo(opPath);
+        ASSERT_FALSE(opPath.empty());
+
+        auto opProxy = sdbus::createProxy(*client, sdbus::ServiceName{kAgentServicePssRecord}, opPath);
+        const auto opProperty = [&](const char* name) {
+            sdbus::Variant value;
+            opProxy->callMethod("Get")
+                .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.Properties"})
+                .withArguments(std::string{kOperation1Iface}, std::string{name})
+                .storeResultsTo(value);
+            return value;
+        };
+        bool completed = false;
+        for (const auto deadline = std::chrono::steady_clock::now() + 5s;
+             !completed && std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+            completed = opProperty("Completed").get<bool>();
+        }
+        ASSERT_TRUE(completed) << "the read must complete within 5 s";
+        ASSERT_EQ(opProperty("Status").get<std::uint32_t>(), 0U) << "the read must end Ok";
+
+        EXPECT_EQ(ask(certIds), "") << "the read left the card's record where the question looks for it";
+        EXPECT_EQ(certIds, std::vector<std::string>{certId});
+
+        client->leaveEventLoop();
+        stopLoop.store(true, std::memory_order_release);
+        loopThread.join();
+        serverConn->detachSdEventLoop();
+    }
+    sd_event_unref(ev);
 }

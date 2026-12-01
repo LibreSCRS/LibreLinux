@@ -14,7 +14,7 @@ CallerAuthorizerTest 6
 CallerIdentityTest 2
 Card1MethodsXmlCodegenTest 1
 CardObjectOperationsTest 33
-CardOperationsIntegrationTest 15
+CardOperationsIntegrationTest 17
 CertResultWireSignatureTest 1
 Certificates1XmlCodegenTest 1
 Config1PropertyKeyMirrorTest 2
@@ -22,9 +22,9 @@ Config1Test 6
 ConfigPathsTest 8
 CredentialsDbusTest 21
 CscaImportDbusTest 28
-DBusAgentClientContractTest 24
-DBusAgentClientTest 20
-DBusServiceTest 21
+DBusAgentClientContractTest 28
+DBusAgentClientTest 37
+DBusServiceTest 24
 EnvPrompterServiceTest 11
 GrantGateTest 3
 HostOperationOwnershipTest 3
@@ -37,7 +37,7 @@ Operation1ErrorCodeXmlGuardTest 1
 Operation1XmlCodegenTest 1
 OperationManagerNameOwnerChangedTest 2
 Photo1XmlCodegenTest 1
-Pkcs11XmlCodegenTest 1
+Pkcs11XmlCodegenTest 2
 PluginDirectoryTest 17
 PolkitAuthorizerOutcomeTest 3
 PolkitAuthorizerTest 15
@@ -65,7 +65,7 @@ SecretMemfdReaderTest 5
 SessionLifecycleWatchTest 14
 Sign1XmlCodegenTest 1
 SignBatch1XmlCodegenTest 1
-SignHwSmokeTest 7
+SignHwSmokeTest 8
 SignSeamWedgeDrainTest 1
 SyncErrorBusNameTest 3
 TransportCaptureGuardTest 8

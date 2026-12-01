@@ -142,6 +142,12 @@ struct BusContractTraits
         return make([](F::FakeAgent& fake) { fake.setAlwaysAuthenticate(true); });
     }
 
+    // The double answers the agent's question about RSA-PSS with its one certificate.
+    static std::unique_ptr<Harness> servingRsaPssCert()
+    {
+        return make([](F::FakeAgent& fake) { fake.serveRsaPssKey(); });
+    }
+
     static std::unique_ptr<Harness> refusingLogin(Refusal r)
     {
         const std::string name = errorNameFor(r);
@@ -257,6 +263,19 @@ TEST(DBusAgentClientWire, AnEcdsaSignArrivesWithItsMechanismToken)
                                              LibreSCRS::Agent::Mechanism::EcdsaSign, digest);
     ASSERT_EQ(r.status, P::Status::Ok);
     EXPECT_EQ(harness->bus->fake->lastSignMechanism(), "ecdsa");
+    EXPECT_EQ(harness->bus->fake->lastSignInput(), digest);
+}
+
+// The same for RSA-PSS: the hash is part of the token, because the agent pads
+// the block for that hash and the request carries nothing else that names it.
+TEST(DBusAgentClientWire, AnRsaPssSignArrivesWithTheTokenOfItsHash)
+{
+    auto harness = BusContractTraits::servingRsaPssCert();
+    const std::vector<std::uint8_t> digest(32, 0x5A);
+    const auto r = harness->client().signRaw(BusContractTraits::reader(), BusContractTraits::certId(),
+                                             LibreSCRS::Agent::Mechanism::RsaPssSha256Sign, digest);
+    ASSERT_EQ(r.status, P::Status::Ok);
+    EXPECT_EQ(harness->bus->fake->lastSignMechanism(), "rsa-pss-sha256");
     EXPECT_EQ(harness->bus->fake->lastSignInput(), digest);
 }
 

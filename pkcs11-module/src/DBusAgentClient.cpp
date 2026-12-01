@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -226,6 +227,31 @@ struct DBusAgentClient::Impl
             return ReadOutcome::AskAgain;
         }
     }
+
+    // The certIds of the card in @p readerPath whose key the agent signs
+    // RSA-PSS with. An answer is a verdict, an empty one too; so is an agent
+    // from before this method (UnknownMethod), which signs RSA-PSS with no
+    // key. Anything else is not -- no answer in time, or an agent with no
+    // completed read of the card on record -- and yields nullopt: the
+    // snapshot goes out without RSA-PSS for the card and is asked for again.
+    std::optional<std::set<std::string>> pssCertificates(const sdbus::ObjectPath& readerPath)
+    {
+        try {
+            std::vector<std::string> certIds;
+            rootProxy->callMethod("PssCertificates")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withTimeout(kLoginStateTimeout)
+                .withArguments(readerPath)
+                .storeResultsTo(certIds);
+            return std::set<std::string>{certIds.begin(), certIds.end()};
+        } catch (const sdbus::Error& e) {
+            if (e.getName() == "org.freedesktop.DBus.Error.UnknownMethod")
+                return std::set<std::string>{};
+            return std::nullopt;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
 };
 
 DBusAgentClient::DBusAgentClient() : m_impl(std::make_unique<Impl>()) {}
@@ -334,6 +360,11 @@ AgentSnapshot DBusAgentClient::enumerate(bool& complete)
             } else if (outcome == Impl::ReadOutcome::Settled) {
                 m_impl->settle(card, readGeneration);
             } else {
+                // One question per card, asked after its certificates are in:
+                // the agent answers it from that read.
+                const auto signsPss = m_impl->pssCertificates(path);
+                if (!signsPss)
+                    complete = false;
                 for (const auto& e : certs) {
                     NeutralCert cert;
                     cert.certId = e.get<0>();
@@ -344,6 +375,7 @@ AgentSnapshot DBusAgentClient::enumerate(bool& complete)
                     cert.keyType = LibreSCRS::Agent::keyTypeFromToken(e.get<9>());
                     cert.keyBits = e.get<10>();
                     cert.canDerive = e.get<11>();
+                    cert.canSignPss = signsPss && signsPss->contains(cert.certId);
                     const auto& fields = e.get<2>();
                     if (auto sg = fields.find("subject"); sg != fields.end()) {
                         if (auto cn = sg->second.find("cn"); cn != sg->second.end())

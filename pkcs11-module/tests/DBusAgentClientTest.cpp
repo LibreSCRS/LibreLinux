@@ -5,7 +5,8 @@
 // The fake hosts:
 //   - org.freedesktop.DBus.ObjectManager on /org/librescrs/Agent (reader+card)
 //   - org.librescrs.Agent.Pkcs11_1 on the same path (CertDer/PublicKey/Login/
-//     Logout/SignRaw/Decrypt) returning canned bytes or a chosen Error name
+//     Logout/PssCertificates/SignRaw/Decrypt) returning canned bytes or a
+//     chosen Error name
 //   - org.librescrs.Agent.Card1.ReadCertificates -> an Operation1 that emits
 //     Certificates1.Result then Operation1.Finished(Ok)
 // so DBusAgentClient::snapshot() can enumerate a card's signing certs end to end.
@@ -26,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <variant>
@@ -105,6 +107,22 @@ public:
                     .withInputParamNames("reader")
                     .withOutputParamNames("idleTimeoutSecs"),
                 sdbus::registerMethod("Logout").implementedAs([](sdbus::ObjectPath) {}).withInputParamNames("reader"),
+                sdbus::registerMethod("PssCertificates")
+                    .implementedAs([this](sdbus::ObjectPath) -> std::vector<std::string> {
+                        ++m_pssCalls;
+                        PssScript script;
+                        {
+                            const std::lock_guard lk(m_pssMtx);
+                            script = m_pss;
+                        }
+                        if (script.silence.count() > 0)
+                            std::this_thread::sleep_for(script.silence);
+                        if (!script.error.empty())
+                            throw sdbus::Error{sdbus::Error::Name{script.error}, "pss err"};
+                        return script.certIds;
+                    })
+                    .withInputParamNames("reader")
+                    .withOutputParamNames("certIds"),
                 sdbus::registerMethod("SignRaw")
                     .implementedAs([this](sdbus::ObjectPath, std::string, std::string,
                                           std::vector<std::uint8_t>) -> std::vector<std::uint8_t> {
@@ -229,6 +247,18 @@ public:
                             })
                             .withOutputParamNames("operation"))
             .forInterface(sdbus::InterfaceName{kCardIface});
+    }
+    // What PssCertificates answers from now on: these certIds, or @p error
+    // when it is not empty, after staying silent for @p silence.
+    void answerRsaPssWith(std::vector<std::string> certIds, std::string error = {},
+                          std::chrono::milliseconds silence = {})
+    {
+        const std::lock_guard lk(m_pssMtx);
+        m_pss = PssScript{std::move(certIds), std::move(error), silence};
+    }
+    [[nodiscard]] int rsaPssCalls() const
+    {
+        return m_pssCalls.load();
     }
     // Start every read and never end it: a CAN window nobody answers.
     void neverFinishReads()
@@ -426,6 +456,15 @@ private:
     std::atomic<bool> m_resultBeforeReplyFinishLater{false};
     std::atomic<bool> m_refuseNextRead{false};
     std::atomic<int> m_getResultCalls{0};
+    struct PssScript
+    {
+        std::vector<std::string> certIds;
+        std::string error;
+        std::chrono::milliseconds silence{0};
+    };
+    std::mutex m_pssMtx;
+    PssScript m_pss;
+    std::atomic<int> m_pssCalls{0};
     std::mutex m_resultMtx;
     bool m_completed = false;
     std::vector<CertResultEntry> m_lastResult;
@@ -855,4 +894,108 @@ TEST(DBusAgentClient, AReadThatOutlastsItsBudgetIsCancelledAtTheAgent)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(bus.fake->cancelCalls(), 1);
     conn->leaveEventLoop();
+}
+
+// --- which keys sign RSA-PSS: one question per card, after its certificates ---
+
+namespace {
+
+constexpr const char* kUnknownMethod = "org.freedesktop.DBus.Error.UnknownMethod";
+
+// Whether the one certificate of the one card in @p snap signs RSA-PSS;
+// nullopt when the snapshot does not hold exactly that.
+std::optional<bool> theCertificateSignsRsaPss(const AgentSnapshot& snap)
+{
+    if (snap.readers.size() != 1 || snap.readers[0].certs.size() != 1)
+        return std::nullopt;
+    return snap.readers[0].certs[0].canSignPss;
+}
+
+} // namespace
+
+// The agent's answer names the certificates; a certId this client does not
+// hold is ignored. The answer is a verdict: it is kept with the snapshot and
+// the next slot query does not ask again.
+TEST(DBusAgentClient, TheRsaPssAnswerMarksTheNamedCertificateAndIsKept)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.answerRsaPssWith({"no-such-cert", "cert-abc"}); });
+    DBusAgentClient client;
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true});
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true});
+    EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "an answer is kept until a reader or card changes";
+    EXPECT_EQ(bus.fake->readCalls(), 1);
+}
+
+// An answer that does not name the certificate is a verdict too -- an empty
+// one, and one naming only some other certificate.
+TEST(DBusAgentClient, ACertificateTheRsaPssAnswerDoesNotNameDoesNotSignIt)
+{
+    for (const std::vector<std::string>& answer : {std::vector<std::string>{}, std::vector<std::string>{"other"}}) {
+        BusFixture bus(true, "None", [&answer](FakeAgent& f) { f.answerRsaPssWith(answer); });
+        DBusAgentClient client;
+        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
+        (void)client.snapshot();
+        EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "an answer is kept until a reader or card changes";
+    }
+}
+
+// An agent from before the question answers UnknownMethod: it signs RSA-PSS
+// with no key. That stands for the snapshot, which is complete -- the next slot
+// query asks nothing -- and nothing is remembered beyond it: once a reader or
+// card changes, the agent is asked again, once.
+TEST(DBusAgentClient, AnAgentWithoutTheRsaPssQuestionIsAskedOncePerCardChange)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.answerRsaPssWith({}, kUnknownMethod); });
+    DBusAgentClient client;
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
+    EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "the snapshot is complete: it must not be asked for again";
+    EXPECT_EQ(bus.fake->readCalls(), 1);
+
+    bus.fake->emitInterfacesRemoved();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the client's loop dispatches it
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
+    (void)client.snapshot();
+    EXPECT_EQ(bus.fake->rsaPssCalls(), 2) << "asked again after the change, and only once";
+}
+
+// The agent could not say -- no read of the card is on its record, or it sees
+// no card there. That is not "no such key": the snapshot goes out without
+// RSA-PSS and the next slot query asks again, with no reader or card change in
+// between, so the mechanism appears as soon as the agent can answer.
+TEST(DBusAgentClient, AnRsaPssQuestionTheAgentCouldNotAnswerIsAskedAgain)
+{
+    for (const char* refusal : {kErrCommunication, kErrUnknownCard}) {
+        BusFixture bus(true, "None", [refusal](FakeAgent& f) { f.answerRsaPssWith({"cert-abc"}, refusal); });
+        DBusAgentClient client;
+        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false})
+            << refusal << ": the certificate is still served, without RSA-PSS";
+        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false}) << refusal;
+        EXPECT_EQ(bus.fake->rsaPssCalls(), 2) << refusal << ": a refusal is not kept as a verdict";
+
+        bus.fake->answerRsaPssWith({"cert-abc"});
+        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true}) << refusal;
+        (void)client.snapshot();
+        EXPECT_EQ(bus.fake->rsaPssCalls(), 3) << refusal << ": the answer, once there, is kept";
+    }
+}
+
+// No answer within the two seconds the question is given is no verdict either.
+// The wait is the real one: the budget is the module's own constant.
+TEST(DBusAgentClient, AnRsaPssQuestionLeftUnansweredIsAskedAgain)
+{
+    BusFixture bus(true, "None",
+                   [](FakeAgent& f) { f.answerRsaPssWith({"cert-abc"}, {}, std::chrono::milliseconds(3000)); });
+    DBusAgentClient client;
+    const auto asked = std::chrono::steady_clock::now();
+    const auto first = client.snapshot();
+    const auto waited = std::chrono::steady_clock::now() - asked;
+    EXPECT_EQ(theCertificateSignsRsaPss(first), std::optional<bool>{false})
+        << "the certificate is still served, without RSA-PSS";
+    EXPECT_GE(waited, std::chrono::milliseconds(1900)) << "the question is given its whole budget";
+
+    bus.fake->answerRsaPssWith({"cert-abc"});
+    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true})
+        << "the next slot query asks again";
+    EXPECT_EQ(bus.fake->rsaPssCalls(), 2);
 }

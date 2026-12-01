@@ -39,6 +39,19 @@ Notable user-visible changes per release. Format follows
   (with a two-second deadline) so that Firefox sees a login the agent has ended
   as one, and asks for the PIN again instead of failing the TLS handshake.
 
+- **RSA-PSS signatures through the PKCS#11 module.** The agent serves the new
+  D-Bus method `Pkcs11_1.PssCertificates(reader)`: the certificates of the card
+  in a reader whose key it signs RSASSA-PSS with, answered at once from the
+  last completed read of the card, with no login and no PIN. The PKCS#11
+  module asks it once per card when it lists the card's certificates (with a
+  two-second deadline) and offers `CKM_RSA_PKCS_PSS` for exactly those keys,
+  which is what a TLS 1.3 client such as Firefox signs with. `Pkcs11_1.SignRaw`
+  takes the mechanisms `rsa-pss-sha256`, `rsa-pss-sha384` and `rsa-pss-sha512`.
+  An agent that cannot answer yet is asked again on the next slot query, so the
+  mechanism appears as soon as it can; a module running against an agent from
+  before the method offers no RSA-PSS and is otherwise unaffected. The
+  certificate list on D-Bus (`Operation.Certificates1`) is unchanged.
+
 - **Every release carries a source tarball this project built.** Not the
   archive GitHub generates for a tag, which omits every submodule tree and
   whose bytes are not ours to assert: the published tarball is a function of
