@@ -43,7 +43,7 @@ PolkitAuthorizerOutcomeTest 3
 PolkitAuthorizerTest 15
 PromptCatalogResolutionTest 3
 PromptDialogAltKindsTest 12
-PromptDialogClientChromeTest 16
+PromptDialogClientChromeTest 17
 PromptDialogRejectTest 2
 PromptDialogRetryContextTest 3
 PromptRegistryTest 9

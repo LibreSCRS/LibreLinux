@@ -7,6 +7,11 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **The PIN prompt names a qualified electronic signature.** A signature with
+  a key whose certificate is qualified for electronic signatures reads
+  "Qualified electronic signature" (Serbian Cyrillic and Latin translated)
+  instead of the generic token operation.
+
 - **A card's identity is read in the background once it is shown.** When a
   card that carries identity data and needs no secret before reading (no CAN,
   no MRZ) appears, the agent reads it once the reader is idle, so the first

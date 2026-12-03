@@ -94,6 +94,23 @@ TEST(PromptDialogClientChrome, AKeyAgreementIsNamedAsSuch)
     EXPECT_TRUE(operation->text().contains(QStringLiteral("Key agreement with the card key")));
 }
 
+// A signature with a key whose certificate is qualified for electronic
+// signatures is named so by the agent, never as a client-supplied artifact.
+TEST(PromptDialogClientChrome, AQualifiedSignatureIsNamedAsSuch)
+{
+    int argc = 1;
+    const char* argv[] = {"chrome-test"};
+    QApplication app(argc, const_cast<char**>(argv));
+
+    PromptDialog dlg(PromptDialog::Kind::Pin, optsWith(QString{}, QStringLiteral("pkcs11-qualified")), nullptr);
+
+    EXPECT_EQ(dlg.findChild<QGroupBox*>(QStringLiteral("clientSuppliedGroup")), nullptr)
+        << "an agent-minted token is not client-supplied";
+    auto* operation = dlg.findChild<QLabel*>(QStringLiteral("operationLabel"));
+    ASSERT_NE(operation, nullptr);
+    EXPECT_TRUE(operation->text().contains(QStringLiteral("Qualified electronic signature")));
+}
+
 TEST(PromptDialogClientChrome, UnknownArtifactStaysFramedAndInert)
 {
     int argc = 1;

@@ -1,12 +1,14 @@
-# Translation template for the LibreSCRS pinentry prompter.
-# SPDX-FileCopyrightText: 2026 hirashix0
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the librescrs-pinentry-kde package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
 #, fuzzy
 msgid ""
 msgstr ""
 "Project-Id-Version: librescrs-pinentry-kde\n"
 "Report-Msgid-Bugs-To: https://librescrs.github.io/\n"
-"POT-Creation-Date: 2026-10-14 22:14+0200\n"
+"POT-Creation-Date: 2026-12-03 11:09+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -93,7 +95,7 @@ msgctxt "@label:textbox PIN entry field"
 msgid "PIN:"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:91
+#: prompter/src/PromptDialog.cpp:95
 #, kde-format
 msgctxt ""
 "@info:status inline error shown above a re-prompt after the card rejected "
@@ -101,26 +103,26 @@ msgctxt ""
 msgid "The value you entered was not accepted. Please try again."
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:94
+#: prompter/src/PromptDialog.cpp:98
 #, kde-format
 msgctxt "@info:status generic inline error shown above a credential re-prompt"
 msgid "Your previous entry was not accepted. Please try again."
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:107
+#: prompter/src/PromptDialog.cpp:111
 #, kde-format
 msgctxt "@info line naming the credential the visible entry form takes"
 msgid "Enter the card access number (CAN) printed on the document."
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:110
+#: prompter/src/PromptDialog.cpp:114
 #, kde-format
 msgctxt "@info line naming the credential the visible entry form takes"
 msgid ""
 "Enter the document details exactly as printed in the machine-readable zone."
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:124
+#: prompter/src/PromptDialog.cpp:128
 #, kde-format
 msgctxt ""
 "@action:button switch the credential prompt back to the card access number "
@@ -128,7 +130,7 @@ msgctxt ""
 msgid "Use card access number (CAN) instead"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:127
+#: prompter/src/PromptDialog.cpp:131
 #, kde-format
 msgctxt ""
 "@action:button switch the credential prompt to the passport machine-readable "
@@ -136,145 +138,151 @@ msgctxt ""
 msgid "Use passport MRZ instead"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:134
+#: prompter/src/PromptDialog.cpp:138
 #, kde-format
 msgctxt "@title:window PIN entry dialog"
 msgid "Enter PIN"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:136
+#: prompter/src/PromptDialog.cpp:140
 #, kde-format
 msgctxt "@title:window CAN entry dialog"
 msgid "Enter Card Access Number"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:138
+#: prompter/src/PromptDialog.cpp:142
 #, kde-format
 msgctxt "@title:window MRZ entry dialog"
 msgid "Enter Machine-Readable Zone"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:140
+#: prompter/src/PromptDialog.cpp:144
 #, kde-format
 msgctxt "@title:window PIN change dialog"
 msgid "Change PIN"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:142
+#: prompter/src/PromptDialog.cpp:146
 #, kde-format
 msgctxt "@title:window generic credential entry"
 msgid "Enter Credentials"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:167
+#: prompter/src/PromptDialog.cpp:177
 #, kde-format
 msgctxt "@info which physical slot of a reader a prompt belongs to"
 msgid "contact"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:169
+#: prompter/src/PromptDialog.cpp:179
 #, kde-format
 msgctxt "@info which physical slot of a reader a prompt belongs to"
 msgid "contactless"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:195
+#: prompter/src/PromptDialog.cpp:212
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Reading identity data"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:197
+#: prompter/src/PromptDialog.cpp:214
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Reading the photograph"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:199
+#: prompter/src/PromptDialog.cpp:216
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Reading certificates"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:201
+#: prompter/src/PromptDialog.cpp:218
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Reading token information"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:203
+#: prompter/src/PromptDialog.cpp:220
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Reading PIN status"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:205
+#: prompter/src/PromptDialog.cpp:222
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Signing a document"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:207
+#: prompter/src/PromptDialog.cpp:224
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Signing multiple documents"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:209
+#: prompter/src/PromptDialog.cpp:226
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Cryptographic token operation"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:211
+#: prompter/src/PromptDialog.cpp:228
 #, kde-format
 msgctxt "@info consented operation"
 msgid "Key agreement with the card key"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:304
+#: prompter/src/PromptDialog.cpp:230
+#, kde-format
+msgctxt "@info consented operation"
+msgid "Qualified electronic signature"
+msgstr ""
+
+#: prompter/src/PromptDialog.cpp:323
 #, kde-format
 msgctxt "@info list of documents included in a batch signing request"
 msgid "Documents: %1"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:319
+#: prompter/src/PromptDialog.cpp:338
 #, kde-format
 msgctxt "@info which reader is asking for the credential"
 msgid "Reader: %1"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:342
+#: prompter/src/PromptDialog.cpp:361
 #, kde-format
 msgctxt "@action:button reveal the reader's full system name"
 msgid "Reader details"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:375
+#: prompter/src/PromptDialog.cpp:394
 #, kde-format
 msgctxt "@info card identity label"
 msgid "Card: %1"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:389
+#: prompter/src/PromptDialog.cpp:408
 #, kde-format
 msgctxt "@info trusted operation label"
 msgid "Operation: %1"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:406
+#: prompter/src/PromptDialog.cpp:425
 #, kde-format
 msgctxt "@title:group framed area for application-supplied request details"
 msgid "Requested by an application"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:413
+#: prompter/src/PromptDialog.cpp:432
 #, kde-format
 msgctxt "@info requester identity label"
 msgid "Requested by: %1"
 msgstr ""
 
-#: prompter/src/PromptDialog.cpp:416
+#: prompter/src/PromptDialog.cpp:435
 #, kde-format
 msgctxt "@info artifact label"
 msgid "Artifact: %1"
