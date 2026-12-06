@@ -5,13 +5,15 @@
 // The fake hosts:
 //   - org.freedesktop.DBus.ObjectManager on /org/librescrs/Agent (reader+card)
 //   - org.librescrs.Agent.Pkcs11_1 on the same path (CertDer/PublicKey/Login/
-//     Logout/PssCertificates/SignRaw/Decrypt) returning canned bytes or a
-//     chosen Error name
+//     Logout/PssCertificates/SignRaw/Decrypt/Derive) returning canned bytes or a
+//     chosen Error name; Login/SignRaw/Decrypt/Derive can answer late, as a
+//     PIN prompt does
 //   - org.librescrs.Agent.Card1.ReadCertificates -> an Operation1 that emits
 //     Certificates1.Result then Operation1.Finished(Ok)
 // so DBusAgentClient::snapshot() can enumerate a card's signing certs end to end.
 
 #include "DBusAgentClient.h"
+#include "InteractiveCall.h"
 #include "AgentErrorNames.h"     // shared wire error names
 #include "AgentInterfaceNames.h" // shared service/path/interface names
 #include "CertResultWire.h"      // shared CertResultEntry — no drift from the consumer
@@ -55,6 +57,7 @@ using ManagedObjects = std::map<sdbus::ObjectPath, std::map<std::string, std::ma
 
 const std::vector<std::uint8_t> kCannedSig = {0xAA, 0xBB, 0xCC, 0xDD};
 const std::vector<std::uint8_t> kCannedPlain = {0x11, 0x22, 0x33};
+const std::vector<std::uint8_t> kCannedZ(48, 0x5A);
 const std::vector<std::uint8_t> kCannedDer = {0x30, 0x82, 0x01};
 const std::vector<std::uint8_t> kCannedModulus = {0xC4, 0x07, 0x19, 0x2A, 0x3B, 0x4C}; // non-zero MSB
 const std::vector<std::uint8_t> kCannedExponent = {0x01, 0x00, 0x01};
@@ -66,10 +69,10 @@ const LibreSCRS::Agent::Operations::RsaPublicKey& rsaOf(const PublicKeyResult& r
 }
 
 // Configurable fake agent. Each Pkcs11_1 method returns its canned bytes or, if
-// a non-empty error name is set, throws it.
+// a non-empty error name is set, answers with that error.
 // MIRROR-OF: LibreAgent/client/qt/tests/fakes/FakeAgent.h - a third fake of
 // the same agent, kept because this one is scripted per test case with canned
-// bytes and thrown error names rather than driven as a shared fixture.
+// bytes and chosen error names rather than driven as a shared fixture.
 class FakeAgent
 {
 public:
@@ -99,10 +102,12 @@ public:
                     .withInputParamNames("reader", "certId")
                     .withOutputParamNames("modulus", "exponent"),
                 sdbus::registerMethod("Login")
-                    .implementedAs([this](sdbus::ObjectPath) -> std::uint32_t {
-                        if (!m_loginError.empty())
-                            throw sdbus::Error{sdbus::Error::Name{m_loginError}, "login err"};
-                        return 600;
+                    .implementedAs([this](sdbus::Result<std::uint32_t>&& result, sdbus::ObjectPath) {
+                        if (!m_loginError.empty()) {
+                            result.returnError(sdbus::Error{sdbus::Error::Name{m_loginError}, "login err"});
+                            return;
+                        }
+                        answerLater(std::move(result), std::uint32_t{600});
                     })
                     .withInputParamNames("reader")
                     .withOutputParamNames("idleTimeoutSecs"),
@@ -124,23 +129,33 @@ public:
                     .withInputParamNames("reader")
                     .withOutputParamNames("certIds"),
                 sdbus::registerMethod("SignRaw")
-                    .implementedAs([this](sdbus::ObjectPath, std::string, std::string,
-                                          std::vector<std::uint8_t>) -> std::vector<std::uint8_t> {
-                        if (!m_signError.empty())
-                            throw sdbus::Error{sdbus::Error::Name{m_signError}, "sign err"};
-                        return kCannedSig;
+                    .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
+                                          std::string, std::string, std::vector<std::uint8_t>) {
+                        if (!m_signError.empty()) {
+                            result.returnError(sdbus::Error{sdbus::Error::Name{m_signError}, "sign err"});
+                            return;
+                        }
+                        answerLater(std::move(result), kCannedSig);
                     })
                     .withInputParamNames("reader", "certId", "mech", "input")
                     .withOutputParamNames("signature"),
                 sdbus::registerMethod("Decrypt")
-                    .implementedAs([this](sdbus::ObjectPath, std::string, std::string,
-                                          std::vector<std::uint8_t>) -> std::vector<std::uint8_t> {
-                        if (!m_decryptError.empty())
-                            throw sdbus::Error{sdbus::Error::Name{m_decryptError}, "dec err"};
-                        return kCannedPlain;
+                    .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
+                                          std::string, std::string, std::vector<std::uint8_t>) {
+                        if (!m_decryptError.empty()) {
+                            result.returnError(sdbus::Error{sdbus::Error::Name{m_decryptError}, "dec err"});
+                            return;
+                        }
+                        answerLater(std::move(result), kCannedPlain);
                     })
                     .withInputParamNames("reader", "certId", "mech", "ciphertext")
-                    .withOutputParamNames("plaintext"))
+                    .withOutputParamNames("plaintext"),
+                sdbus::registerMethod("Derive")
+                    .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
+                                          std::string,
+                                          std::vector<std::uint8_t>) { answerLater(std::move(result), kCannedZ); })
+                    .withInputParamNames("reader", "certId", "point")
+                    .withOutputParamNames("z"))
             .forInterface(sdbus::InterfaceName{kPkcs11Iface});
 
         // Reader1 child object — properties read by GetManagedObjects.
@@ -280,6 +295,20 @@ public:
     [[nodiscard]] int getResultCalls() const
     {
         return m_getResultCalls.load();
+    }
+
+    // A human-paced call (PIN prompt): Login/SignRaw/Decrypt/Derive answer this
+    // much later, from a thread of their own, so this fake's bus loop stays free.
+    void setInteractiveDelayMs(int ms)
+    {
+        m_interactiveDelayMs.store(ms);
+    }
+
+    ~FakeAgent()
+    {
+        std::lock_guard lk(m_answerMtx);
+        for (auto& t : m_answers)
+            t.join();
     }
 
     void setSignError(const std::string& name)
@@ -444,6 +473,24 @@ private:
     std::atomic<int> m_secondCardReadCalls{0};
     std::atomic<int> m_cancelCalls{0};
     std::atomic<bool> m_neverFinishReads{false};
+    template <typename Value>
+    void answerLater(sdbus::Result<Value>&& result, Value value)
+    {
+        const int delayMs = m_interactiveDelayMs.load();
+        if (delayMs <= 0) {
+            result.returnResults(value);
+            return;
+        }
+        std::lock_guard lk(m_answerMtx);
+        m_answers.emplace_back([r = std::move(result), v = std::move(value), delayMs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            r.returnResults(v);
+        });
+    }
+
+    std::atomic<int> m_interactiveDelayMs{0};
+    std::mutex m_answerMtx;
+    std::vector<std::thread> m_answers;
     std::string m_signError;
     std::string m_decryptError;
     std::string m_loginError;
@@ -998,4 +1045,164 @@ TEST(DBusAgentClient, AnRsaPssQuestionLeftUnansweredIsAskedAgain)
     EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true})
         << "the next slot query asks again";
     EXPECT_EQ(bus.fake->rsaPssCalls(), 2);
+}
+
+// A call that waits on a human (PIN prompt) must not hold the module's bus
+// connection: another thread of the same application asking for the slots
+// meanwhile is answered at once, not when the human is done.
+namespace {
+
+constexpr int kHumanDelayMs = 3000;
+constexpr std::chrono::milliseconds kPromptSlotQuery{1000};
+
+template <typename Call>
+std::chrono::milliseconds snapshotWhile(DBusAgentClient& client, Call call)
+{
+    std::thread waiting(call);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the call is on the wire
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto snap = client.snapshot();
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    waiting.join();
+    EXPECT_EQ(snap.readers.size(), 1u);
+    return took;
+}
+
+void slowAgent(FakeAgent& f)
+{
+    f.setInteractiveDelayMs(kHumanDelayMs);
+}
+
+} // namespace
+
+TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindASignatureWaitingOnThePin)
+{
+    BusFixture bus(true, "None", slowAgent);
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    const auto took = snapshotWhile(client, [&] {
+        const std::vector<std::uint8_t> input{0x01, 0x02};
+        const auto r = client.signRaw(kReader0, "cert-abc", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+        EXPECT_EQ(r.status, Status::Ok);
+        EXPECT_EQ(r.bytes, kCannedSig);
+    });
+    EXPECT_LT(took, kPromptSlotQuery);
+}
+
+TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindADecryptionWaitingOnThePin)
+{
+    BusFixture bus(true, "None", slowAgent);
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    const auto took = snapshotWhile(client, [&] {
+        const std::vector<std::uint8_t> ciphertext{0x05, 0x06};
+        const auto r = client.decrypt(kReader0, "cert-abc", ciphertext);
+        EXPECT_EQ(r.status, Status::Ok);
+        EXPECT_EQ(r.bytes, kCannedPlain);
+    });
+    EXPECT_LT(took, kPromptSlotQuery);
+}
+
+TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindAKeyAgreementWaitingOnThePin)
+{
+    BusFixture bus(true, "None", slowAgent);
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    const auto took = snapshotWhile(client, [&] {
+        const std::vector<std::uint8_t> peerPoint(97, 0x04);
+        const auto r = client.derive(kReader0, "cert-abc", peerPoint);
+        EXPECT_EQ(r.status, Status::Ok);
+        EXPECT_EQ(r.bytes, kCannedZ);
+    });
+    EXPECT_LT(took, kPromptSlotQuery);
+}
+
+TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindALoginWaitingOnThePin)
+{
+    BusFixture bus(true, "None", slowAgent);
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    const auto took = snapshotWhile(client, [&] {
+        const auto r = client.login(kReader0);
+        EXPECT_EQ(r.status, Status::Ok);
+        EXPECT_EQ(r.idleTimeoutSecs, 600u);
+    });
+    EXPECT_LT(took, kPromptSlotQuery);
+}
+
+// callInteractive measures its own deadline: an answer that does not come in
+// time fails with the error a synchronous call gave, never with the NoReply an
+// asynchronous sd-bus timeout would report (which reads as "agent gone").
+namespace {
+
+struct InteractiveProxy
+{
+    std::unique_ptr<sdbus::IConnection> conn = sdbus::createSessionBusConnection();
+    std::unique_ptr<sdbus::IProxy> proxy =
+        sdbus::createProxy(*conn, sdbus::ServiceName{kServiceName}, sdbus::ObjectPath{kRootPath});
+    InteractiveProxy()
+    {
+        conn->enterEventLoopAsync();
+    }
+    ~InteractiveProxy()
+    {
+        proxy.reset();
+        conn->leaveEventLoop();
+    }
+    std::vector<std::uint8_t> sign(std::chrono::milliseconds deadline)
+    {
+        return callInteractive<std::vector<std::uint8_t>>(
+            *proxy, sdbus::InterfaceName{kPkcs11Iface}, "SignRaw", deadline, sdbus::ObjectPath{kReader0},
+            std::string{"cert-abc"}, std::string{"rsa-pkcs"}, std::vector<std::uint8_t>{0x01});
+    }
+};
+
+std::string errorNameOf(const std::function<void()>& call)
+{
+    try {
+        call();
+    } catch (const sdbus::Error& e) {
+        return e.getName();
+    }
+    return {};
+}
+
+} // namespace
+
+TEST(InteractiveCall, AnAnswerInTimeIsReturned)
+{
+    BusFixture bus;
+    InteractiveProxy p;
+    EXPECT_EQ(p.sign(std::chrono::seconds(5)), kCannedSig);
+}
+
+TEST(InteractiveCall, AnAgentErrorPassesThroughUnchanged)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.setSignError("org.librescrs.Agent.Error.Cancelled"); });
+    InteractiveProxy p;
+    EXPECT_EQ(errorNameOf([&] { (void)p.sign(std::chrono::seconds(5)); }), "org.librescrs.Agent.Error.Cancelled");
+}
+
+TEST(InteractiveCall, ADeadlineEndsTheWaitWithTheErrorASynchronousCallGave)
+{
+    BusFixture bus(true, "None", slowAgent);
+    InteractiveProxy p;
+    const auto synchronous = errorNameOf([&] {
+        std::vector<std::uint8_t> sig;
+        p.proxy->callMethod("SignRaw")
+            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+            .withTimeout(std::chrono::seconds(1))
+            .withArguments(sdbus::ObjectPath{kReader0}, std::string{"cert-abc"}, std::string{"rsa-pkcs"},
+                           std::vector<std::uint8_t>{0x01})
+            .storeResultsTo(sig);
+    });
+    ASSERT_FALSE(synchronous.empty()) << "the slow fake must outlast a 1 s synchronous call";
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto interactive = errorNameOf([&] { (void)p.sign(std::chrono::seconds(1)); });
+    const auto took = std::chrono::steady_clock::now() - t0;
+
+    EXPECT_EQ(interactive, synchronous);
+    EXPECT_GE(took, std::chrono::milliseconds(900));
+    EXPECT_LT(took, std::chrono::milliseconds(kHumanDelayMs)) << "the deadline, not the agent's answer, ended the wait";
 }

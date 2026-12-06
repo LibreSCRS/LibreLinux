@@ -23,7 +23,7 @@ ConfigPathsTest 8
 CredentialsDbusTest 21
 CscaImportDbusTest 28
 DBusAgentClientContractTest 28
-DBusAgentClientTest 37
+DBusAgentClientTest 44
 DBusServiceTest 24
 EnvPrompterServiceTest 11
 GrantGateTest 3

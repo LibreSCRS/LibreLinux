@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 
 #include "DBusAgentClient.h"
+#include "InteractiveCall.h"
 
 #include "AgentInterfaceNames.h" // shared service/path/interface names
 #include "CertResultWire.h"
@@ -496,12 +497,8 @@ LoginResult DBusAgentClient::login(const std::string& reader)
     }
     try {
         auto proxy = pkcs11Proxy(*m_impl->conn);
-        std::uint32_t idle = 0;
-        proxy->callMethod("Login")
-            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withTimeout(kInteractiveTimeout)
-            .withArguments(sdbus::ObjectPath{reader})
-            .storeResultsTo(idle);
+        const auto idle = callInteractive<std::uint32_t>(*proxy, sdbus::InterfaceName{kPkcs11Iface}, "Login",
+                                                         kInteractiveTimeout, sdbus::ObjectPath{reader});
         r.status = Status::Ok;
         r.idleTimeoutSecs = idle;
     } catch (...) {
@@ -565,13 +562,9 @@ BytesResult DBusAgentClient::signRaw(const std::string& reader, const std::strin
         // The input (DigestInfo, raw message or digest) and the returned
         // signature pass straight through and are NEVER logged.
         auto proxy = pkcs11Proxy(*m_impl->conn);
-        std::vector<std::uint8_t> sig;
-        proxy->callMethod("SignRaw")
-            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withTimeout(kInteractiveTimeout)
-            .withArguments(sdbus::ObjectPath{reader}, certId, token,
-                           std::vector<std::uint8_t>{input.begin(), input.end()})
-            .storeResultsTo(sig);
+        auto sig = callInteractive<std::vector<std::uint8_t>>(
+            *proxy, sdbus::InterfaceName{kPkcs11Iface}, "SignRaw", kInteractiveTimeout, sdbus::ObjectPath{reader},
+            certId, token, std::vector<std::uint8_t>{input.begin(), input.end()});
         r.status = Status::Ok;
         r.bytes = std::move(sig);
     } catch (...) {
@@ -592,14 +585,10 @@ BytesResult DBusAgentClient::decrypt(const std::string& reader, const std::strin
         auto proxy = pkcs11Proxy(*m_impl->conn);
         // The plaintext is moved, never copied: nothing is left in this frame
         // for the caller to miss when it wipes r.bytes.
-        std::vector<std::uint8_t> plain;
-        proxy->callMethod("Decrypt")
-            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withTimeout(kInteractiveTimeout)
-            .withArguments(sdbus::ObjectPath{reader}, certId,
-                           std::string{LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt)},
-                           std::vector<std::uint8_t>{ciphertext.begin(), ciphertext.end()})
-            .storeResultsTo(plain);
+        auto plain = callInteractive<std::vector<std::uint8_t>>(
+            *proxy, sdbus::InterfaceName{kPkcs11Iface}, "Decrypt", kInteractiveTimeout, sdbus::ObjectPath{reader},
+            certId, std::string{LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt)},
+            std::vector<std::uint8_t>{ciphertext.begin(), ciphertext.end()});
         r.status = Status::Ok;
         r.bytes = std::move(plain);
     } catch (...) {
@@ -620,13 +609,9 @@ BytesResult DBusAgentClient::derive(const std::string& reader, const std::string
         // The peer's point is public; the secret Z the agent answers is moved
         // into the result, never copied, and the caller wipes it.
         auto proxy = pkcs11Proxy(*m_impl->conn);
-        std::vector<std::uint8_t> z;
-        proxy->callMethod("Derive")
-            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withTimeout(kInteractiveTimeout)
-            .withArguments(sdbus::ObjectPath{reader}, certId,
-                           std::vector<std::uint8_t>{peerPoint.begin(), peerPoint.end()})
-            .storeResultsTo(z);
+        auto z = callInteractive<std::vector<std::uint8_t>>(
+            *proxy, sdbus::InterfaceName{kPkcs11Iface}, "Derive", kInteractiveTimeout, sdbus::ObjectPath{reader},
+            certId, std::vector<std::uint8_t>{peerPoint.begin(), peerPoint.end()});
         r.status = Status::Ok;
         r.bytes = std::move(z);
     } catch (...) {
