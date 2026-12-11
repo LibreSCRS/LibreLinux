@@ -305,7 +305,7 @@ jobs:
           # thing: an unowned name answers ServiceUnknown, nothing spawns.
           dbus-run-session --config-file=ci/dbus-session-isolated.conf -- \
             ctest --test-dir build-asan-p11 \
-            -R "DBusAgentClient" --output-on-failure --no-tests=error
+            -R "AgentClientContract|DBusAgentClient" --output-on-failure --no-tests=error
 
       # --- Thread-sanitizer gate for the agent concurrency invariants -------
       # The reader-map / ReaderObject-field locking (BusExporter::m_readersMutex
