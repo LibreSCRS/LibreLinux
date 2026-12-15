@@ -23,7 +23,7 @@ ConfigPathsTest 8
 CredentialsDbusTest 21
 CscaImportDbusTest 28
 DBusAgentClientContractTest 28
-DBusAgentClientTest 44
+DBusAgentClientTest 46
 DBusServiceTest 24
 EnvPrompterServiceTest 11
 GrantGateTest 3
@@ -71,4 +71,6 @@ SyncErrorBusNameTest 3
 TransportCaptureGuardTest 8
 TypedChannelWedgeDrainTest 2
 TypedResultStoreTest 16
+module_lifetime_dbus.sh 6
+module_under_p11kit.sh 1
 pkcs11_tool_rpc.sh 1

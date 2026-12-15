@@ -22,14 +22,22 @@
 #include <sdbus-c++/sdbus-c++.h>
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <variant>
@@ -1205,4 +1213,93 @@ TEST(InteractiveCall, ADeadlineEndsTheWaitWithTheErrorASynchronousCallGave)
     EXPECT_EQ(interactive, synchronous);
     EXPECT_GE(took, std::chrono::milliseconds(900));
     EXPECT_LT(took, std::chrono::milliseconds(kHumanDelayMs)) << "the deadline, not the agent's answer, ended the wait";
+}
+
+// --- closeInheritedTransport: what a forked child does with the bus socket ---
+
+namespace {
+
+std::set<int> openSockets()
+{
+    std::set<int> sockets;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+        const int fd = std::stoi(entry.path().filename().string());
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode))
+            sockets.insert(fd);
+    }
+    return sockets;
+}
+
+// A client and the one socket that constructing it opened: its connection.
+struct ClientAndItsSocket
+{
+    std::unique_ptr<DBusAgentClient> client;
+    int socket = -1;
+
+    ClientAndItsSocket()
+    {
+        const std::set<int> before = openSockets();
+        client = std::make_unique<DBusAgentClient>();
+        for (const int fd : openSockets()) {
+            if (before.contains(fd))
+                continue;
+            EXPECT_EQ(socket, -1) << "the client opened more than one socket";
+            socket = fd;
+        }
+    }
+};
+
+// The exit status of a forked child that runs @p body, which may use only what
+// is safe after fork in a process with threads; -1 if it did not exit.
+template <typename Body>
+int exitStatusOfForkedChild(Body body)
+{
+    const pid_t pid = ::fork();
+    if (pid == 0)
+        ::_exit(body());
+    int status = 0;
+    if (pid < 0 || ::waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+        return -1;
+    return WEXITSTATUS(status);
+}
+
+} // namespace
+
+TEST(DBusAgentClient, AForkedChildClosesItsCopyOfTheBusSocketAndTheParentKeepsIts)
+{
+    BusFixture bus;
+    ClientAndItsSocket c;
+    ASSERT_TRUE(c.client->connected());
+    ASSERT_GE(c.socket, 0);
+
+    EXPECT_EQ(exitStatusOfForkedChild([&] {
+                  c.client->closeInheritedTransport();
+                  return ::fcntl(c.socket, F_GETFD) == -1 && errno == EBADF ? 0 : 1;
+              }),
+              0)
+        << "the child still holds the connection's descriptor";
+
+    EXPECT_NE(::fcntl(c.socket, F_GETFD), -1);
+    EXPECT_TRUE(c.client->connected());
+    EXPECT_EQ(c.client->snapshot().readers.size(), 1u) << "the parent's connection no longer answers";
+}
+
+// The bus library closes the socket itself when the bus goes away, and the
+// number may be the application's by the time a child is forked.
+TEST(DBusAgentClient, ADescriptorThatNowNamesAnotherFileIsNotClosedInTheChild)
+{
+    BusFixture bus;
+    ClientAndItsSocket c;
+    ASSERT_GE(c.socket, 0);
+
+    EXPECT_EQ(exitStatusOfForkedChild([&] {
+                  const int other = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                  if (other < 0 || ::dup2(other, c.socket) != c.socket)
+                      return 2;
+                  c.client->closeInheritedTransport();
+                  return ::fcntl(c.socket, F_GETFD) != -1 ? 0 : 1;
+              }),
+              0)
+        << "the child closed a descriptor that was no longer the connection";
 }

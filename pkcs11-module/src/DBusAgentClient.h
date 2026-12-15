@@ -41,6 +41,10 @@ public:
     DBusAgentClient();
     ~DBusAgentClient() override;
 
+    /// @brief Closes this process's copy of the bus connection's descriptor
+    ///        and nothing else; the connection stays the parent's.
+    void closeInheritedTransport() noexcept override;
+
     [[nodiscard]] bool connected() const noexcept override;
 
     /// @brief Cached: re-enumerates from the bus only when the cache is dirty

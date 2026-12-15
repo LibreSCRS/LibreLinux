@@ -12,6 +12,9 @@
 
 #include <sdbus-c++/sdbus-c++.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -100,6 +103,13 @@ struct DBusAgentClient::Impl
     std::unique_ptr<sdbus::IProxy> rootProxy; // GetManagedObjects + ObjectManager signals
     bool ok = false;
 
+    // The connection's descriptor and which socket it was when taken, kept for
+    // a forked child: the bus library answers nothing about a connection in a
+    // process that did not open it, so the child cannot ask.
+    int busFd = -1;
+    dev_t busFdDevice{};
+    ino_t busFdInode{};
+
     std::mutex cacheMtx;
     AgentSnapshot cached;
     std::atomic<bool> dirty{true}; // first snapshot() always enumerates
@@ -123,7 +133,14 @@ struct DBusAgentClient::Impl
     Impl()
     {
         try {
+            // sdbus-c++ keeps one process-lifetime connection behind every
+            // Variant and creates it on first use. Create it now: the module
+            // registers its exit handler once this client exists, and exit
+            // handlers run in reverse, so only what exists by then is still
+            // there while the module shuts down at exit.
+            (void)sdbus::Variant{};
             conn = sdbus::createSessionBusConnection();
+            rememberBusDescriptor();
             rootProxy = sdbus::createProxy(*conn, sdbus::ServiceName{kServiceName}, sdbus::ObjectPath{kRootPath});
 
             // Live slot updates: any reader/card add or remove on the
@@ -159,6 +176,23 @@ struct DBusAgentClient::Impl
     {
         if (conn)
             conn->leaveEventLoop();
+    }
+
+    // Not knowing the descriptor costs a forked child its early close and
+    // nothing else, so a failure here does not fail the connection.
+    void rememberBusDescriptor() noexcept
+    {
+        try {
+            const int fd = conn->getEventLoopPollData().fd;
+            struct stat st{};
+            if (fd >= 0 && ::fstat(fd, &st) == 0) {
+                busFd = fd;
+                busFdDevice = st.st_dev;
+                busFdInode = st.st_ino;
+            }
+        } catch (...) {
+            busFd = -1;
+        }
     }
 
     // Map a thrown sdbus::Error into a Status; a non-D-Bus failure is treated
@@ -257,6 +291,23 @@ struct DBusAgentClient::Impl
 
 DBusAgentClient::DBusAgentClient() : m_impl(std::make_unique<Impl>()) {}
 DBusAgentClient::~DBusAgentClient() = default;
+
+void DBusAgentClient::closeInheritedTransport() noexcept
+{
+    // fstat(2), close(2) and two stores: nothing that waits, nothing of the
+    // bus library's, whose locks a thread that stayed in the parent may hold.
+    // The connection is the parent's and stays open there. The number is
+    // closed only while it still names the socket it named when it was taken:
+    // the library closes it on its own when the bus goes away, and the
+    // application may have been handed the same number since.
+    Impl& impl = *m_impl;
+    struct stat now{};
+    if (impl.busFd >= 0 && ::fstat(impl.busFd, &now) == 0 && now.st_dev == impl.busFdDevice &&
+        now.st_ino == impl.busFdInode)
+        (void)::close(impl.busFd);
+    impl.busFd = -1;
+    impl.ok = false;
+}
 
 bool DBusAgentClient::connected() const noexcept
 {
