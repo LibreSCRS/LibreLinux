@@ -19,6 +19,12 @@ of exercising the module against real hardware.
 > wire. You type the PIN/CAN into the prompter when it appears. A wrong **signing
 > PIN** decrements an irreversible on-card counter — if the prompter rejects a
 > PIN, **stop** and recheck before retrying (the agent does not retry for you).
+> The dialog's heading says what the PIN is for, and the dialog names the PIN
+> it takes, the key, the card and the reader, and the attempts left; it warns
+> when one attempt is left. When no PIN can help — the PIN is blocked, must be
+> changed first or is still in its transport state, or the key is not active —
+> the prompter shows a notice with no entry field instead: close it, do not
+> look for a PIN to type.
 
 ## Architecture recap (what you are testing)
 
@@ -122,7 +128,8 @@ NSS. Where it does not, register the module:
 
 Browse to a TLS server that **requests a client certificate** (any mTLS test
 endpoint). **Expected:** Firefox offers the card cert; on selection the **agent
-prompter** appears once to collect the PIN; the handshake completes. Reload /
+prompter** appears once to collect the PIN, naming the key of the certificate
+you picked; the handshake completes. Reload /
 issue several requests — confirm **no re-prompt storm** (the lease covers
 repeated signs within its idle window).
 

@@ -75,7 +75,31 @@ Notable user-visible changes per release. Format follows
     for. A listing that breaks the records' rules is refused whole and asked
     for again, as the socket transport refuses it.
   - The prompters answer `ShowNotice`, behind the same caller check as every
-    other method, with `error` until they show notices.
+    other method.
+
+- **The PIN prompt names the PIN, the key and the card, and a notice appears
+  when no PIN can help.** The agent speaks version 3 of the prompter protocol:
+  every PIN request says what it is for and carries the role, identity and
+  label of the secret it asks for, the card and key it concerns, the attempts
+  left, and for an unblock the PIN it unblocks and what the unblock costs. The
+  agent refuses a prompter that speaks an older version.
+  - The KDE prompter composes the heading from the purpose and the PIN's role,
+    in place of the bare "Enter PIN", and names the secret, the key, the card,
+    the reader and the attempts left; it warns in the same dialog when one
+    attempt is left. A change, activation or unblock says that it changes the
+    card permanently, an unblock names the PIN it restores, and a PIN
+    activation says whether the key is activated with it. A request without a
+    purpose the prompter knows, or one that does not fit the form, is answered
+    `error` and opens no window.
+  - The change form can offer an explicit choice to keep the existing PIN; only
+    that choice answers `ok_no_new`, and only to a request that allowed it.
+  - `ShowNotice` shows a notice, a dialog with no entry field, when the PIN is
+    blocked, must be changed first or is still in its transport state, or the
+    key is not active: one sentence per case and per way of recovering a
+    blocked PIN, and the card's own guidance.
+  - The new texts are translated into Serbian, Cyrillic and Latin.
+  - The headless test prompter answers only a request for the user PIN it is
+    configured for, and cancels every other request and every notice.
 
 - **Every release carries a source tarball this project built.** Not the
   archive GitHub generates for a tag, which omits every submodule tree and

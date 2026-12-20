@@ -52,6 +52,15 @@ static_assert(LibreSCRS::Agent::Operations::kLongestDeadline <
                       LibreSCRS::Agent::PrompterClient::kDefaultInteractiveBudget),
               "every prompt deadline must stay strictly below the interactive call budget");
 
+// The longest chain of dialogs one request may run is the agent library's
+// number, and every transport that carries a request through its prompting
+// sizes itself from it. One call here carries one dialog of that chain, so the
+// call budget covers the whole chain with room to spare.
+static_assert(LibreSCRS::Agent::Operations::kMaxSequentialPromptBudget <
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      LibreSCRS::Agent::PrompterClient::kDefaultInteractiveBudget),
+              "the interactive call budget must cover the longest prompt chain");
+
 namespace {
 
 constexpr const char* kMockServiceName = "org.librescrs.Prompter1.BudgetTest";
@@ -215,4 +224,17 @@ TEST(PrompterClientInteractiveBudget, BudgetExpiryDismissesTheOrphanedPrompt)
 
     clientConn->leaveEventLoop();
     serverConn->leaveEventLoop();
+}
+
+// The chain budget this host is built against: MRZ then a PIN change, the
+// longest chain the agent can run. Pinned beside the call budget it bounds, so
+// a change of the agent library's number is a reviewed change here too.
+TEST(PrompterClientInteractiveBudget, TheChainBudgetFollowsTheAgentLibrary)
+{
+    using LibreSCRS::Agent::Operations::deadlineFor;
+    using LibreSCRS::Agent::Operations::kMaxSequentialPromptBudget;
+    using LibreSCRS::Agent::Operations::PromptKind;
+    EXPECT_EQ(kMaxSequentialPromptBudget, std::chrono::milliseconds{480'000});
+    EXPECT_EQ(kMaxSequentialPromptBudget, deadlineFor(PromptKind::Mrz) + deadlineFor(PromptKind::ChangePin));
+    EXPECT_LT(kMaxSequentialPromptBudget, PrompterClient::kDefaultInteractiveBudget);
 }

@@ -263,12 +263,12 @@ TEST_F(PrompterClientPinChangeTest, OkRoundTripReturnsBothSecrets)
     EXPECT_TRUE(result.userMessage.empty());
 }
 
-TEST_F(PrompterClientPinChangeTest, OkWithEmptySecretsIsTolerated)
+TEST_F(PrompterClientPinChangeTest, OkWithAnEmptyCurrentSecretIsPassedOn)
 {
-    // Zero-byte-but-sealed payloads are the legitimate "ok with empty entry"
-    // encoding (engaged-but-empty Secure::String), mirroring the single-secret
-    // reader contract. Not expected for change_pin in practice, but tolerated.
-    m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "", .secondaryBytes = ""});
+    // A zero-byte-but-sealed first secret is an engaged-but-empty
+    // Secure::String, as on the single-secret path: the transport passes it on
+    // and the agent library decides what an empty entry means.
+    m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "", .secondaryBytes = "5678"});
 
     const auto result = m_client->requestPinChange(PromptOptions{});
 
@@ -276,7 +276,74 @@ TEST_F(PrompterClientPinChangeTest, OkWithEmptySecretsIsTolerated)
     ASSERT_TRUE(result.current.has_value());
     ASSERT_TRUE(result.newPin.has_value());
     EXPECT_TRUE(result.current->empty());
-    EXPECT_TRUE(result.newPin->empty());
+    EXPECT_EQ(result.newPin->view(), "5678");
+    EXPECT_TRUE(result.newPinEntered);
+}
+
+// "Keep the PIN" is said by its own word, never by an empty new PIN: an empty
+// second secret under plain "ok" is no answer, and nothing of it is passed on.
+TEST_F(PrompterClientPinChangeTest, EmptySecondarySecretWithOkIsAnError)
+{
+    for (const bool optional : {false, true}) {
+        m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "1234", .secondaryBytes = ""});
+        PromptOptions opts;
+        opts.newPinOptional = optional;
+
+        const auto result = m_client->requestPinChange(opts);
+
+        EXPECT_EQ(result.status, PromptStatus::Error) << "new_pin_optional=" << optional;
+        EXPECT_FALSE(result.current.has_value()) << "new_pin_optional=" << optional;
+        EXPECT_FALSE(result.newPin.has_value()) << "new_pin_optional=" << optional;
+    }
+}
+
+// The holder kept the current PIN on a request that allowed it: the first
+// secret is there, the new one is absent, and the result says so explicitly.
+TEST_F(PrompterClientPinChangeTest, OkNoNewOnlyWithNewPinOptional)
+{
+    m_mock->setBehavior(MultiBehavior{.status = "ok_no_new", .primaryBytes = "12345678", .secondaryBytes = ""});
+    PromptOptions opts;
+    opts.newPinOptional = true;
+
+    const auto result = m_client->requestPinChange(opts);
+
+    EXPECT_EQ(result.status, PromptStatus::Ok);
+    ASSERT_TRUE(result.current.has_value());
+    EXPECT_EQ(result.current->view(), "12345678");
+    EXPECT_FALSE(result.newPin.has_value());
+    EXPECT_FALSE(result.newPinEntered);
+
+    const auto captured = m_mock->captured();
+    ASSERT_TRUE(captured.options.contains("new_pin_optional"));
+    EXPECT_TRUE(captured.options.at("new_pin_optional").get<bool>());
+
+    // The same request answered with a new PIN after all is a plain change.
+    m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "12345678", .secondaryBytes = "5678"});
+    const auto entered = m_client->requestPinChange(opts);
+    EXPECT_EQ(entered.status, PromptStatus::Ok);
+    ASSERT_TRUE(entered.newPin.has_value());
+    EXPECT_EQ(entered.newPin->view(), "5678");
+    EXPECT_TRUE(entered.newPinEntered);
+
+    // "No new PIN" that carries one is malformed, and nothing of it is kept.
+    m_mock->setBehavior(MultiBehavior{.status = "ok_no_new", .primaryBytes = "12345678", .secondaryBytes = "5678"});
+    const auto malformed = m_client->requestPinChange(opts);
+    EXPECT_EQ(malformed.status, PromptStatus::Error);
+    EXPECT_FALSE(malformed.current.has_value());
+    EXPECT_FALSE(malformed.newPin.has_value());
+}
+
+TEST_F(PrompterClientPinChangeTest, OkNoNewWithoutTheOptionIsAnError)
+{
+    m_mock->setBehavior(MultiBehavior{.status = "ok_no_new", .primaryBytes = "12345678", .secondaryBytes = ""});
+
+    const auto result = m_client->requestPinChange(PromptOptions{});
+
+    EXPECT_EQ(result.status, PromptStatus::Error);
+    EXPECT_FALSE(result.current.has_value());
+    EXPECT_FALSE(result.newPin.has_value());
+    // A request that did not allow it does not say it allowed it.
+    EXPECT_FALSE(m_mock->captured().options.contains("new_pin_optional"));
 }
 
 TEST_F(PrompterClientPinChangeTest, CancelledYieldsNoSecrets)
@@ -400,6 +467,8 @@ TEST_F(PrompterClientPinChangeTest, OptionsMapOntoChangePinWireVocabulary)
     opts.pinLabel = "Signature PIN";
     opts.minLength = 4U;
     opts.maxLength = 8U;
+    opts.newMinLength = 4U;
+    opts.newMaxLength = 8U;
     // description deliberately empty to confirm the absent-field path.
 
     const auto result = m_client->requestPinChange(opts);
@@ -416,8 +485,8 @@ TEST_F(PrompterClientPinChangeTest, OptionsMapOntoChangePinWireVocabulary)
     ASSERT_TRUE(captured.options.contains("artifact"));
     EXPECT_EQ(captured.options.at("artifact").get<std::string>(), "eID");
 
-    // The single seam bound pair maps onto BOTH per-role field bounds the
-    // change_pin dialog exposes (current => primary_*, new/confirm => new_*).
+    // The first field's bounds and the new PIN's bounds each reach their own
+    // keys (current => primary_*, new/confirm => new_*).
     ASSERT_TRUE(captured.options.contains("primary_min_length"));
     EXPECT_EQ(captured.options.at("primary_min_length").get<std::uint32_t>(), 4U);
     ASSERT_TRUE(captured.options.contains("primary_max_length"));
@@ -461,4 +530,119 @@ TEST_F(PrompterClientPinChangeTest, EmptyTitleIsOmittedSoThePrompterOwnsTheActio
     EXPECT_FALSE(captured.options.contains("title")) << "empty title must be omitted (prompter default applies)";
     ASSERT_TRUE(captured.options.contains("card_label"));
     ASSERT_TRUE(captured.options.contains("pin_label"));
+}
+
+// The PIN dialog keys reach the change form: what it is for, the secret typed
+// into the first field (its role, identity and label), the key and the card it
+// concerns, and the attempts that secret has left.
+TEST_F(PrompterClientPinChangeTest, SendsPurposeKindIdKeyAndRetries)
+{
+    namespace wire = LibreSCRS::PrompterWire;
+    m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "1234", .secondaryBytes = "5678"});
+
+    PromptOptions opts;
+    opts.purpose = wire::PromptPurpose::ActivatePin;
+    opts.pinKind = "sign";
+    opts.pinId = "pin:02";
+    opts.pinLabel = "Signature PIN";
+    opts.cardLabel = "Holder Name";
+    opts.keyLabel = "Signing key";
+    opts.retriesLeft = 1U;
+    opts.retriesMax = 3U;
+    opts.keyActivation = wire::KeyActivation::NotAvailable;
+
+    ASSERT_EQ(m_client->requestPinChange(opts).status, PromptStatus::Ok);
+
+    const auto o = m_mock->captured().options;
+    ASSERT_TRUE(o.contains("purpose"));
+    EXPECT_EQ(o.at("purpose").get<std::string>(), "activate_pin");
+    ASSERT_TRUE(o.contains("pin_kind"));
+    EXPECT_EQ(o.at("pin_kind").get<std::string>(), "sign");
+    ASSERT_TRUE(o.contains("pin_id"));
+    EXPECT_EQ(o.at("pin_id").get<std::string>(), "pin:02");
+    ASSERT_TRUE(o.contains("pin_label"));
+    EXPECT_EQ(o.at("pin_label").get<std::string>(), "Signature PIN");
+    ASSERT_TRUE(o.contains("card_label"));
+    EXPECT_EQ(o.at("card_label").get<std::string>(), "Holder Name");
+    ASSERT_TRUE(o.contains("key_label"));
+    EXPECT_EQ(o.at("key_label").get<std::string>(), "Signing key");
+    ASSERT_TRUE(o.contains("retries_left"));
+    EXPECT_EQ(o.at("retries_left").get<std::uint32_t>(), 1U);
+    ASSERT_TRUE(o.contains("retries_max"));
+    EXPECT_EQ(o.at("retries_max").get<std::uint32_t>(), 3U);
+    ASSERT_TRUE(o.contains("key_activation"));
+    EXPECT_EQ(o.at("key_activation").get<std::string>(), "not_available");
+    // Nothing of an unblock rides a request that is not one.
+    for (const char* key : {"target_pin_kind", "target_pin_label", "uses_left", "unblocks_left"}) {
+        EXPECT_FALSE(o.contains(key)) << key;
+    }
+
+    // An unblock names the PIN it unblocks and what the unblock costs; the
+    // first field holds the PUK, so the attempts are the PUK's.
+    PromptOptions unblock;
+    unblock.purpose = wire::PromptPurpose::Unblock;
+    unblock.pinKind = "puk";
+    unblock.targetPinKind = "user";
+    unblock.targetPinLabel = "User PIN";
+    unblock.usesLeft = 9U;
+    unblock.unblocksLeft = 4U;
+    unblock.retriesLeft = 2U;
+    unblock.newPinOptional = true;
+    ASSERT_EQ(m_client->requestPinChange(unblock).status, PromptStatus::Ok);
+
+    const auto u = m_mock->captured().options;
+    ASSERT_TRUE(u.contains("purpose"));
+    EXPECT_EQ(u.at("purpose").get<std::string>(), "unblock");
+    ASSERT_TRUE(u.contains("pin_kind"));
+    EXPECT_EQ(u.at("pin_kind").get<std::string>(), "puk");
+    ASSERT_TRUE(u.contains("target_pin_kind"));
+    EXPECT_EQ(u.at("target_pin_kind").get<std::string>(), "user");
+    ASSERT_TRUE(u.contains("target_pin_label"));
+    EXPECT_EQ(u.at("target_pin_label").get<std::string>(), "User PIN");
+    ASSERT_TRUE(u.contains("uses_left"));
+    EXPECT_EQ(u.at("uses_left").get<std::uint32_t>(), 9U);
+    ASSERT_TRUE(u.contains("unblocks_left"));
+    EXPECT_EQ(u.at("unblocks_left").get<std::uint32_t>(), 4U);
+    ASSERT_TRUE(u.contains("retries_left"));
+    EXPECT_EQ(u.at("retries_left").get<std::uint32_t>(), 2U);
+    // Unknown counts are absent, never sent as zero.
+    EXPECT_FALSE(u.contains("retries_max"));
+    EXPECT_FALSE(u.contains("key_activation"));
+    EXPECT_FALSE(u.contains("key_label"));
+}
+
+// The first field and the new PIN are bounded by their own records: a PUK's
+// length is not the new PIN's.
+TEST_F(PrompterClientPinChangeTest, SendsSeparateBoundsForTheTwoFields)
+{
+    m_mock->setBehavior(MultiBehavior{.status = "ok", .primaryBytes = "12345678", .secondaryBytes = "5678"});
+
+    PromptOptions opts;
+    opts.purpose = LibreSCRS::PrompterWire::PromptPurpose::Unblock;
+    opts.minLength = 8U;
+    opts.maxLength = 8U;
+    opts.newMinLength = 4U;
+    opts.newMaxLength = 6U;
+
+    ASSERT_EQ(m_client->requestPinChange(opts).status, PromptStatus::Ok);
+
+    const auto o = m_mock->captured().options;
+    ASSERT_TRUE(o.contains("primary_min_length"));
+    EXPECT_EQ(o.at("primary_min_length").get<std::uint32_t>(), 8U);
+    ASSERT_TRUE(o.contains("primary_max_length"));
+    EXPECT_EQ(o.at("primary_max_length").get<std::uint32_t>(), 8U);
+    ASSERT_TRUE(o.contains("new_min_length"));
+    EXPECT_EQ(o.at("new_min_length").get<std::uint32_t>(), 4U);
+    ASSERT_TRUE(o.contains("new_max_length"));
+    EXPECT_EQ(o.at("new_max_length").get<std::uint32_t>(), 6U);
+
+    // Bounds the agent did not set are absent, not borrowed from the other field.
+    PromptOptions firstOnly;
+    firstOnly.minLength = 8U;
+    firstOnly.maxLength = 8U;
+    ASSERT_EQ(m_client->requestPinChange(firstOnly).status, PromptStatus::Ok);
+    const auto f = m_mock->captured().options;
+    EXPECT_TRUE(f.contains("primary_min_length"));
+    EXPECT_FALSE(f.contains("new_min_length"));
+    EXPECT_FALSE(f.contains("new_max_length"));
 }

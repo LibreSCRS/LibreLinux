@@ -4,6 +4,8 @@
 
 #include "InputWidgetBase.h"
 
+#include <QString>
+
 class QLineEdit;
 
 namespace LibreLinux::Prompter {
@@ -15,7 +17,9 @@ class PinInputWidget : public InputWidgetBase
 {
     Q_OBJECT
 public:
-    explicit PinInputWidget(int minLen, int maxLen, QWidget* parent = nullptr);
+    /// @param role  The secret the field takes, as the holder reads it
+    ///              ("User PIN", "PUK"); empty selects the generic "PIN".
+    PinInputWidget(int minLen, int maxLen, const QString& role = {}, QWidget* parent = nullptr);
     ~PinInputWidget() override;
 
     [[nodiscard]] int captureSecretFd() override;

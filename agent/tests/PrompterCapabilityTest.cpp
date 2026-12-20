@@ -33,6 +33,15 @@ TEST(PrompterCapability, AnOlderContractIsRefused)
     EXPECT_FALSE(usable(0));
 }
 
+// A version-2 helper drops every key that says what a PIN dialog is for and
+// would show a bare heading again, and it has no notice window at all. It is
+// refused like any older helper, never driven in a reduced form.
+TEST(PrompterCapability, VersionTwoHelperIsTooOld)
+{
+    EXPECT_FALSE(usable(2U));
+    EXPECT_TRUE(usable(3U));
+}
+
 TEST(PrompterCapability, ANewerContractIsAccepted)
 {
     // The agent uses only what it knows about. Refusing forward would strand a

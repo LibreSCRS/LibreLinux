@@ -55,9 +55,20 @@ public:
     // memfds (primary = current, secondary = new); the confirm re-entry never
     // crosses the wire. Both fds are read into cleansing Secure::Strings BEFORE
     // either is committed, so a seal-verification failure on either fd fails the
-    // whole change closed (status Error) with NO partial secret escaping. Like
-    // the single-secret calls this is synchronous, blocking, and no-throw.
+    // whole change closed (status Error) with NO partial secret escaping. The
+    // holder keeping the current PIN is said by "ok_no_new" alone, and only to
+    // a request that allowed it: the result then holds the current PIN and
+    // says no new one was entered. An empty new PIN under "ok" is an error.
+    // Like the single-secret calls this is synchronous, blocking, and no-throw.
     [[nodiscard]] PinChangePromptResult requestPinChange(const PromptOptions& options) override;
+
+    // A notice over Prompter1.ShowNotice: a window with nothing to type into,
+    // answered by one status word and no fd. The outcome of the operation that
+    // shows it is settled before it is shown, so every answer -- including a
+    // helper that is missing or too old -- is only a status. Synchronous,
+    // blocking and no-throw like the requests above.
+    [[nodiscard]] PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind kind,
+                                          const PromptOptions& options) override;
 
     // Issues Prompter1.Cancel so the prompter dismisses the ONE window
     // @p promptId names. Invoked when an Operation in AwaitingConsent is

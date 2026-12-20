@@ -273,7 +273,8 @@ plasmashell, the Purpose loader and KIO pick up the new paths.
 
 2. **Signing via Purpose.** In Dolphin, right-click a PDF → *Share* → **Sign
    with LibreSCRS smart card**. Choose the signing certificate, then enter the
-   PIN in the prompter. A signed file is produced (AdES B-B by default; the
+   PIN in the prompter; the dialog says what the PIN is for and names the key,
+   the card and the reader. A signed file is produced (AdES B-B by default; the
    timestamp/long-term tier follows `~/.config/librescrs/agent.conf`).
    If signing fails with `org.freedesktop.PolicyKit1`/"Not authorized" and the
    prompter never appears, the polkit action from step **3a** is not installed
@@ -318,7 +319,13 @@ Common issues:
   the session environment; re-log so plasmashell inherits them.
 - **Prompter never appears.** Confirm `librescrs-pinentry-kde.service` and
   `org.librescrs.Prompter.service` installed, and that you are in a graphical
-  session (the prompter needs the display server and KDE platform plugin).
+  session (the prompter needs the display server and KDE platform plugin). The
+  agent refuses a prompter older than its own protocol: install the prompter
+  from the same build as the agent.
+- **A notice instead of a PIN dialog.** No PIN can help this operation: the
+  PIN is blocked, must be changed first or is still in its transport state, or
+  the key is not active. The notice says which, and what to do; it has no entry
+  field.
 - **Signing or trust-tier config refused with "Not authorized".** The polkit
   action is not registered. The agent gates these through polkit (active
   whenever polkitd is running), and polkit denies unknown action ids. Install

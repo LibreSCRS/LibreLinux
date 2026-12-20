@@ -6,6 +6,7 @@
 
 #include <QString>
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 
@@ -32,11 +33,17 @@ class ChangePinInputWidget : public InputWidgetBase
 public:
     /// @param currentMin/currentMax  Bounds of the CURRENT PIN field.
     /// @param newMin/newMax          Bounds of the new AND confirm fields.
-    /// @param pinLabel               Human-readable PIN role name shown in
-    ///                               the field labels; empty selects the
-    ///                               generic "PIN" wording.
+    /// @param pinLabel               Human-readable role of the PIN being
+    ///                               set, shown in the new-PIN labels; empty
+    ///                               selects the generic "PIN" wording.
+    /// @param currentFieldLabel      Label of the FIRST field when it takes
+    ///                               something other than the current PIN
+    ///                               (a transport value, a PUK); empty
+    ///                               selects "Current <role>:".
+    /// @param newPinOptional         Offer the explicit choice to keep the
+    ///                               existing PIN instead of setting one.
     ChangePinInputWidget(int currentMin, int currentMax, int newMin, int newMax, const QString& pinLabel,
-                         QWidget* parent = nullptr);
+                         const QString& currentFieldLabel = {}, bool newPinOptional = false, QWidget* parent = nullptr);
     ~ChangePinInputWidget() override;
 
     /// Captures the CURRENT PIN into a sealed memfd (InputWidgetBase
@@ -62,6 +69,11 @@ public:
     /// Cleared automatically as soon as the new or confirm entry changes.
     void showConfirmMismatch();
 
+    /// True when the form offered the keep choice and the holder took it:
+    /// the new PIN is then not asked for, and @ref captureNewSecretFd hands
+    /// back an empty sealed secret.
+    [[nodiscard]] bool keepChosen() const;
+
 protected:
     // Field-read seams — the only paths that consume the line-edit values.
     // Virtual so tests can inject counting/ordering recorders.
@@ -74,11 +86,13 @@ private:
     // (QString COW) — same caveat as PinInputWidget::scrubEdit.
     void scrubEdit(QLineEdit* edit);
     void clearConfirmMismatch();
+    void applyKeepChoice(bool keep);
 
     QLineEdit* m_currentEdit;
     QLineEdit* m_newEdit;
     QLineEdit* m_confirmEdit;
     QLabel* m_mismatchLabel;
+    QCheckBox* m_keepCheck = nullptr; // null unless the new PIN is optional
 };
 
 } // namespace LibreLinux::Prompter

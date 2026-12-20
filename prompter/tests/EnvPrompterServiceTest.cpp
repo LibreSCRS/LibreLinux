@@ -5,9 +5,12 @@
 // (EnvPrompterService) over a REAL private session bus: the same
 // caller-identity trust gate as the production prompter (CallerAuthorizer,
 // authorised here via the LIBRELINUX_TESTING env-override escape hatch, same
-// convention as PrompterAuthIntegrationTest), answering RequestSecret from
-// LIBRESCRS_TEST_PIN/CAN/MRZ, and the per-kind burn-through guard tripped by
-// the wire's `attempt` retry-context option.
+// convention as PrompterAuthIntegrationTest), the lock that answers ONLY the
+// expected request -- a PIN to use, of role "user", whose pin_id is
+// LIBRESCRS_TEST_PIN_ID -- and cancels every other, and the burn-through
+// guard tripped by the wire's `attempt` retry-context option.
+//
+// Every secret and identifier here is made up; none is a real card's.
 //
 // No Qt/dialog involved (this prompter never shows UI), so unlike
 // PrompterAuthIntegrationTest this needs no QApplication/event-loop dance —
@@ -29,6 +32,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -89,11 +93,50 @@ std::string readAll(int fd)
     return out;
 }
 
+// Made-up values: never a real card's PIN or PIN identity.
+constexpr const char* kFakePin = "13579";
+constexpr const char* kFakePinId = "test-pin-01@3f00";
+
+// The one request the lock answers: a PIN to use, the user's, of the
+// expected identity.
+std::map<std::string, sdbus::Variant> expectedRequest()
+{
+    return {{"purpose", sdbus::Variant{std::string{"use"}}},
+            {"pin_kind", sdbus::Variant{std::string{"user"}}},
+            {"pin_id", sdbus::Variant{std::string{kFakePinId}}},
+            {"key_label", sdbus::Variant{std::string{"Test Auth Key"}}}};
+}
+
+std::map<std::string, sdbus::Variant> with(std::map<std::string, sdbus::Variant> opts, const std::string& key,
+                                           sdbus::Variant value)
+{
+    opts.insert_or_assign(key, std::move(value));
+    return opts;
+}
+
 std::map<std::string, sdbus::Variant> attemptOptions(std::uint32_t attempt)
 {
-    std::map<std::string, sdbus::Variant> opts;
-    opts.emplace("attempt", sdbus::Variant{attempt});
-    return opts;
+    return with(expectedRequest(), "attempt", sdbus::Variant{attempt});
+}
+
+// Everything this process writes to stderr while @p fn runs.
+template <class Fn>
+std::string stderrDuring(Fn&& fn)
+{
+    std::fflush(stderr);
+    char path[] = "/tmp/env-prompter-log-XXXXXX";
+    const int capture = ::mkstemp(path);
+    EXPECT_GE(capture, 0);
+    ::unlink(path);
+    const int saved = ::dup(STDERR_FILENO);
+    ::dup2(capture, STDERR_FILENO);
+    fn();
+    std::fflush(stderr);
+    ::dup2(saved, STDERR_FILENO);
+    ::close(saved);
+    std::string out = readAll(capture);
+    ::close(capture);
+    return out;
 }
 
 class EnvPrompterServiceTest : public ::testing::Test
@@ -123,8 +166,7 @@ protected:
         m_serverConn->leaveEventLoop();
         ::unsetenv(kPeerEnv);
         ::unsetenv("LIBRESCRS_TEST_PIN");
-        ::unsetenv("LIBRESCRS_TEST_CAN");
-        ::unsetenv("LIBRESCRS_TEST_MRZ");
+        ::unsetenv("LIBRESCRS_TEST_PIN_ID");
     }
 
     std::unique_ptr<sdbus::IConnection> m_serverConn;
@@ -135,107 +177,153 @@ protected:
 
 } // namespace
 
-// --- First-ever request per kind: answers from the env, no retry context ---
+// --- The lock: only the expected request is answered ----------------------
 
-TEST_F(EnvPrompterServiceTest, FirstPinRequestReturnsTheEnvSecret)
+TEST_F(EnvPrompterServiceTest, AnswersOnlyTheExpectedUsePromptForTheUserPin)
 {
-    ::setenv("LIBRESCRS_TEST_PIN", "1234", 1);
-    auto result = m_client->RequestSecret("pin", {});
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    auto result = m_client->RequestSecret("pin", expectedRequest());
     EXPECT_EQ(std::get<0>(result), "ok");
-    EXPECT_EQ(readAll(std::get<1>(result).get()), "1234");
+    EXPECT_EQ(readAll(std::get<1>(result).get()), kFakePin);
     EXPECT_TRUE(std::get<2>(result).empty());
 }
 
-TEST_F(EnvPrompterServiceTest, FirstCanRequestReturnsTheEnvSecret)
+TEST_F(EnvPrompterServiceTest, WithoutAnExpectedPinIdEveryPinRequestIsCancelled)
 {
-    ::setenv("LIBRESCRS_TEST_CAN", "654321", 1);
-    auto result = m_client->RequestSecret("can", {});
-    EXPECT_EQ(std::get<0>(result), "ok");
-    EXPECT_EQ(readAll(std::get<1>(result).get()), "654321");
-}
-
-TEST_F(EnvPrompterServiceTest, FirstMrzRequestReturnsTheEnvSecret)
-{
-    ::setenv("LIBRESCRS_TEST_MRZ", "P<UTOERIKSSON<<ANNA<MARIA", 1);
-    auto result = m_client->RequestSecret("mrz", {});
-    EXPECT_EQ(std::get<0>(result), "ok");
-    EXPECT_EQ(readAll(std::get<1>(result).get()), "P<UTOERIKSSON<<ANNA<MARIA");
-}
-
-TEST_F(EnvPrompterServiceTest, UnrecognisedKindReturnsErrorWithNoSecret)
-{
-    auto result = m_client->RequestSecret("bogus", {});
-    EXPECT_EQ(std::get<0>(result), "error");
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    // LIBRESCRS_TEST_PIN_ID unset: no request can be the expected one.
+    auto result = m_client->RequestSecret("pin", expectedRequest());
+    EXPECT_EQ(std::get<0>(result), "cancelled");
     EXPECT_EQ(readAll(std::get<1>(result).get()), "");
+
+    ::setenv("LIBRESCRS_TEST_PIN_ID", "", 1); // set but empty is no identity either
+    auto empty = m_client->RequestSecret("pin", with(expectedRequest(), "pin_id", sdbus::Variant{std::string{}}));
+    EXPECT_EQ(std::get<0>(empty), "cancelled");
+    EXPECT_EQ(readAll(std::get<1>(empty).get()), "");
 }
 
-TEST_F(EnvPrompterServiceTest, MissingEnvVarReturnsErrorNotASecret)
+TEST_F(EnvPrompterServiceTest, AnotherPinIdIsCancelled)
 {
-    // LIBRESCRS_TEST_CAN deliberately unset.
-    auto result = m_client->RequestSecret("can", {});
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    auto other = m_client->RequestSecret(
+        "pin", with(expectedRequest(), "pin_id", sdbus::Variant{std::string{"test-pin-02@3f00"}}));
+    EXPECT_EQ(std::get<0>(other), "cancelled");
+    EXPECT_EQ(readAll(std::get<1>(other).get()), "");
+
+    auto opts = expectedRequest();
+    opts.erase("pin_id");
+    auto absent = m_client->RequestSecret("pin", opts);
+    EXPECT_EQ(std::get<0>(absent), "cancelled") << "a request that does not say whose PIN is not the expected one";
+}
+
+TEST_F(EnvPrompterServiceTest, AnotherPinKindIsCancelled)
+{
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    for (const char* kind : {"sign", "puk", "can", "unknown"}) {
+        auto result = m_client->RequestSecret("pin", with(expectedRequest(), "pin_kind", sdbus::Variant{kind}));
+        EXPECT_EQ(std::get<0>(result), "cancelled") << kind;
+        EXPECT_EQ(readAll(std::get<1>(result).get()), "") << kind;
+    }
+    auto opts = expectedRequest();
+    opts.erase("pin_kind");
+    EXPECT_EQ(std::get<0>(m_client->RequestSecret("pin", opts)), "cancelled");
+}
+
+TEST_F(EnvPrompterServiceTest, AnotherPurposeIsCancelled)
+{
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    for (const char* purpose : {"activate_key", "unblock", "change", "activate_pin", "bogus"}) {
+        auto result = m_client->RequestSecret("pin", with(expectedRequest(), "purpose", sdbus::Variant{purpose}));
+        EXPECT_EQ(std::get<0>(result), "cancelled") << purpose;
+        EXPECT_EQ(readAll(std::get<1>(result).get()), "") << purpose;
+    }
+    auto opts = expectedRequest();
+    opts.erase("purpose");
+    EXPECT_EQ(std::get<0>(m_client->RequestSecret("pin", opts)), "cancelled");
+}
+
+TEST_F(EnvPrompterServiceTest, OtherSecretKindsAreCancelled)
+{
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    for (const char* kind : {"can", "mrz", "bogus"}) {
+        auto result = m_client->RequestSecret(kind, expectedRequest());
+        EXPECT_EQ(std::get<0>(result), "cancelled") << kind;
+        EXPECT_EQ(readAll(std::get<1>(result).get()), "") << kind;
+    }
+}
+
+TEST_F(EnvPrompterServiceTest, ChangePinRequestIsCancelled)
+{
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    auto result = m_client->RequestSecrets("change_pin", with(expectedRequest(), "purpose", sdbus::Variant{"change"}));
+    EXPECT_EQ(std::get<0>(result), "cancelled");
+    EXPECT_EQ(readAll(std::get<1>(result).get()), "");
+    EXPECT_EQ(readAll(std::get<2>(result).get()), "");
+}
+
+TEST_F(EnvPrompterServiceTest, NoticeIsCancelled)
+{
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    EXPECT_EQ(m_client->ShowNotice("pin_blocked", expectedRequest()), "cancelled");
+    EXPECT_EQ(m_client->ShowNotice("no_such_notice", {}), "cancelled");
+}
+
+TEST_F(EnvPrompterServiceTest, RefusalIsLoggedWithoutTheSecret)
+{
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    const std::string log = stderrDuring([this] {
+        auto result = m_client->RequestSecret("pin", with(expectedRequest(), "pin_kind", sdbus::Variant{"sign"}));
+        EXPECT_EQ(std::get<0>(result), "cancelled");
+        auto change = m_client->RequestSecrets("change_pin", expectedRequest());
+        EXPECT_EQ(std::get<0>(change), "cancelled");
+        EXPECT_EQ(m_client->ShowNotice("key_not_active", {}), "cancelled");
+    });
+    EXPECT_NE(log.find("refused"), std::string::npos) << log;
+    EXPECT_NE(log.find("pin_kind=sign"), std::string::npos) << "the log says what was refused: " << log;
+    EXPECT_NE(log.find("change_pin"), std::string::npos) << log;
+    EXPECT_NE(log.find("key_not_active"), std::string::npos) << log;
+    EXPECT_EQ(log.find(kFakePin), std::string::npos) << "the secret never reaches the log";
+}
+
+TEST_F(EnvPrompterServiceTest, MissingTestPinReturnsErrorNotASecret)
+{
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
+    // LIBRESCRS_TEST_PIN deliberately unset.
+    auto result = m_client->RequestSecret("pin", expectedRequest());
     EXPECT_EQ(std::get<0>(result), "error");
     EXPECT_EQ(readAll(std::get<1>(result).get()), "");
 }
 
 // --- Burn-through guard: a retry-context request refuses, and TRIPS the
-// guard so every LATER request for that same kind also refuses -- mirroring
-// g_pinFailed's "never present the secret again" discipline for whichever
-// kind actually carries `attempt`. In a real agent-driven run that is ONLY
-// CAN/MRZ (CredentialCache::applyRetryContext); the PIN case below
-// hand-injects `attempt` purely to exercise the same mechanism uniformly --
-// the real agent never attaches `attempt` to a PIN request (see
-// EnvPrompterService.h), so this scenario cannot occur from genuine agent
-// traffic. Real PIN burn-through protection is the harness's own
-// g_pinFailed/SKIP_IF_PIN_FAILED discipline, not this guard. ---
+// guard so every LATER request also refuses -- mirroring g_pinFailed's "never
+// present the secret again" discipline. The real agent never attaches
+// `attempt` to a PIN request (see EnvPrompterService.h): `attempt` here is
+// hand-injected to exercise the mechanism. Real PIN burn-through protection
+// is the lock above plus the harness's own discipline, not this guard. ---
 
-TEST_F(EnvPrompterServiceTest, RetryContextRequestIsRefusedAndTripsTheGuardForThatKind)
+TEST_F(EnvPrompterServiceTest, RetryContextRequestIsRefusedAndTripsTheGuard)
 {
-    ::setenv("LIBRESCRS_TEST_PIN", "1234", 1);
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
 
-    // NOTE: attemptOptions(2) below is a HAND-INJECTED retry signal to
-    // exercise the guard mechanism on "pin" -- it does not model how the real
-    // agent talks to this prompter (PIN prompts never carry `attempt`; see
-    // EnvPrompterService.h). Any kind would do here; PIN is used only for
-    // parallelism with the CAN/MRZ cases above.
-    //
-    // A re-prompt (attempt > 0): the previous "1234" was rejected by the
-    // card. The service must refuse rather than hand it out again.
+    // A re-prompt (attempt > 0): the previous answer was rejected by the card.
+    // The service must refuse rather than hand it out again.
     auto retry = m_client->RequestSecret("pin", attemptOptions(2));
     EXPECT_EQ(std::get<0>(retry), "error");
     EXPECT_EQ(readAll(std::get<1>(retry).get()), "");
 
-    // A LATER request for the SAME kind, even one that looks like a fresh
-    // first-ever ask (no attempt option), must still be refused: the guard
-    // is per-process, not per-request, exactly like g_pinFailed.
-    auto again = m_client->RequestSecret("pin", {});
+    // A LATER request, even the expected first-ever ask, must still be
+    // refused: the guard is per-process, not per-request.
+    auto again = m_client->RequestSecret("pin", expectedRequest());
     EXPECT_EQ(std::get<0>(again), "error") << "the burn-through guard must persist past the tripping request";
     EXPECT_EQ(readAll(std::get<1>(again).get()), "");
-}
-
-TEST_F(EnvPrompterServiceTest, BurnThroughGuardIsPerKindNotGlobal)
-{
-    ::setenv("LIBRESCRS_TEST_PIN", "1234", 1);
-    ::setenv("LIBRESCRS_TEST_CAN", "654321", 1);
-
-    // Trip the PIN guard.
-    auto pinRetry = m_client->RequestSecret("pin", attemptOptions(2));
-    EXPECT_EQ(std::get<0>(pinRetry), "error");
-
-    // A fresh CAN request is UNAFFECTED -- the guard is scoped per secret
-    // kind, matching the header's documented per-kind atomics.
-    auto can = m_client->RequestSecret("can", {});
-    EXPECT_EQ(std::get<0>(can), "ok");
-    EXPECT_EQ(readAll(std::get<1>(can).get()), "654321");
-}
-
-// --- change_pin is out of scope: always refuses -----------------------------
-
-TEST_F(EnvPrompterServiceTest, RequestSecretsAlwaysRefuses)
-{
-    auto result = m_client->RequestSecrets("change_pin", {});
-    EXPECT_EQ(std::get<0>(result), "error");
-    EXPECT_EQ(readAll(std::get<1>(result).get()), "");
-    EXPECT_EQ(readAll(std::get<2>(result).get()), "");
 }
 
 // --- Cancel: nothing to dismiss, must never throw ---------------------------
@@ -250,16 +338,16 @@ TEST_F(EnvPrompterServiceTest, CancelIsANoOpAndNeverThrows)
 TEST_F(EnvPrompterServiceTest, UnauthorizedCallerGetsUnauthorizedStatus)
 {
     ::setenv(kPeerEnv, "/usr/bin/true", 1); // re-point: our own exe no longer matches
-    ::setenv("LIBRESCRS_TEST_PIN", "1234", 1);
+    ::setenv("LIBRESCRS_TEST_PIN", kFakePin, 1);
+    ::setenv("LIBRESCRS_TEST_PIN_ID", kFakePinId, 1);
 
-    auto result = m_client->RequestSecret("pin", {});
+    auto result = m_client->RequestSecret("pin", expectedRequest());
     EXPECT_EQ(std::get<0>(result), "unauthorized");
     EXPECT_EQ(readAll(std::get<1>(result).get()), "") << "an unauthorized caller must never receive the env secret";
 }
 
 TEST_F(EnvPrompterServiceTest, ShowNoticeIsGatedOnTheCallerLikeEveryOtherMethod)
 {
-    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "error") << "the agent hears a notice this prompter cannot show";
     ::setenv(kPeerEnv, "/usr/bin/true", 1); // re-point: our own exe no longer matches
     EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "unauthorized");
 }

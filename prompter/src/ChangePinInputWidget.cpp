@@ -8,12 +8,14 @@
 #include <KLocalizedString>
 
 #include <QByteArray>
+#include <QCheckBox>
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 
@@ -39,10 +41,14 @@ QLineEdit* makePinEdit(int minLen, int maxLen, const char* objectName, QWidget* 
 } // namespace
 
 ChangePinInputWidget::ChangePinInputWidget(int currentMin, int currentMax, int newMin, int newMax,
-                                           const QString& pinLabel, QWidget* parent)
+                                           const QString& pinLabel, const QString& currentFieldLabel,
+                                           bool newPinOptional, QWidget* parent)
     : InputWidgetBase(parent), m_currentEdit(makePinEdit(currentMin, currentMax, "currentPinEdit", this)),
-      m_newEdit(makePinEdit(newMin, newMax, "newPinEdit", this)),
-      m_confirmEdit(makePinEdit(newMin, newMax, "confirmPinEdit", this)), m_mismatchLabel(new QLabel(this))
+      // An empty new PIN is no signal -- only the explicit keep choice may
+      // leave it out -- so the new fields take at least one digit whatever
+      // lower bound the request carried.
+      m_newEdit(makePinEdit(std::max(newMin, 1), newMax, "newPinEdit", this)),
+      m_confirmEdit(makePinEdit(std::max(newMin, 1), newMax, "confirmPinEdit", this)), m_mismatchLabel(new QLabel(this))
 {
     // %1 is the human-readable PIN role name (e.g. "signature PIN").
     // A "pin_<digits>" label is the agent-side selector synthesized for
@@ -57,7 +63,10 @@ ChangePinInputWidget::ChangePinInputWidget(int currentMin, int currentMax, int n
     // setBuddy() -- addRow(QWidget*, QWidget*) does not set one on its own,
     // and three identical unlabelled password boxes in tab order is the
     // actual defect a missing name on just the first field would miss.
-    auto* currentLabel = new QLabel(i18nc("@label:textbox current PIN entry field", "Current %1:", role), this);
+    auto* currentLabel =
+        new QLabel(currentFieldLabel.isEmpty() ? i18nc("@label:textbox current PIN entry field", "Current %1:", role)
+                                               : currentFieldLabel,
+                   this);
     currentLabel->setBuddy(m_currentEdit);
     auto* newLabel = new QLabel(i18nc("@label:textbox new PIN entry field", "New %1:", role), this);
     newLabel->setBuddy(m_newEdit);
@@ -66,6 +75,16 @@ ChangePinInputWidget::ChangePinInputWidget(int currentMin, int currentMax, int n
 
     auto* layout = new QFormLayout(this);
     layout->addRow(currentLabel, m_currentEdit);
+    // The holder chooses to keep the PIN; an empty field never says it.
+    if (newPinOptional) {
+        // %1 is the PIN's role, e.g. "User PIN".
+        m_keepCheck = new QCheckBox(
+            i18nc("@option:check keep the PIN the card has instead of setting a new one", "Keep the existing %1", role),
+            this);
+        m_keepCheck->setObjectName(QStringLiteral("keepPinCheck"));
+        layout->addRow(m_keepCheck);
+        connect(m_keepCheck, &QCheckBox::toggled, this, &ChangePinInputWidget::applyKeepChoice);
+    }
     layout->addRow(newLabel, m_newEdit);
     layout->addRow(confirmLabel, m_confirmEdit);
 
@@ -136,6 +155,14 @@ int ChangePinInputWidget::captureSecretFd()
 
 int ChangePinInputWidget::captureNewSecretFd()
 {
+    if (keepChosen()) {
+        // Nothing was asked for, so nothing is read: the new and confirm
+        // buffers are only scrubbed, and the kept PIN is said by the reply
+        // word, never by this empty secret.
+        scrubEdit(m_newEdit);
+        scrubEdit(m_confirmEdit);
+        return makeEmptySealedFd();
+    }
     QByteArray utf8 = readNewFieldValue().toUtf8();
     const int fd = makeSealedSecretFd(std::string_view{utf8.constData(), static_cast<std::size_t>(utf8.size())});
     utf8.fill('\0');
@@ -148,13 +175,29 @@ int ChangePinInputWidget::captureNewSecretFd()
 
 bool ChangePinInputWidget::isValid() const
 {
-    return m_currentEdit->hasAcceptableInput() && m_newEdit->hasAcceptableInput() &&
-           m_confirmEdit->hasAcceptableInput();
+    if (!m_currentEdit->hasAcceptableInput()) {
+        return false;
+    }
+    return keepChosen() || (m_newEdit->hasAcceptableInput() && m_confirmEdit->hasAcceptableInput());
 }
 
 bool ChangePinInputWidget::confirmMatchesNew() const
 {
-    return readNewFieldValue() == readConfirmFieldValue();
+    // A kept PIN sets nothing, so there is nothing to confirm.
+    return keepChosen() || readNewFieldValue() == readConfirmFieldValue();
+}
+
+bool ChangePinInputWidget::keepChosen() const
+{
+    return m_keepCheck != nullptr && m_keepCheck->isChecked();
+}
+
+void ChangePinInputWidget::applyKeepChoice(bool keep)
+{
+    m_newEdit->setEnabled(!keep);
+    m_confirmEdit->setEnabled(!keep);
+    clearConfirmMismatch();
+    Q_EMIT validityChanged();
 }
 
 void ChangePinInputWidget::showConfirmMismatch()

@@ -23,6 +23,11 @@ namespace LibreLinux::Prompter {
 
 namespace {
 
+// The ONLY two variables this prompter reads: the test PIN, and the identity
+// of the PIN it may be handed to.
+constexpr const char* kTestPinVar = "LIBRESCRS_TEST_PIN";
+constexpr const char* kExpectedPinIdVar = "LIBRESCRS_TEST_PIN_ID";
+
 std::optional<std::string> envValue(const char* name)
 {
     const char* v = std::getenv(name);
@@ -57,6 +62,38 @@ std::tuple<std::string, sdbus::UnixFd, std::string> errorReply(const std::string
                            std::move(fd), message);
 }
 
+std::tuple<std::string, sdbus::UnixFd, std::string> cancelledReply()
+{
+    sdbus::UnixFd fd{makeEmptySealedFd(), sdbus::adopt_fd};
+    return std::make_tuple(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Cancelled)},
+                           std::move(fd), std::string{});
+}
+
+// A string option, or empty when absent or of another type.
+std::string optionString(const std::map<std::string, sdbus::Variant>& options, const char* key)
+{
+    auto it = options.find(key);
+    if (it == options.end()) {
+        return {};
+    }
+    try {
+        return it->second.get<std::string>();
+    } catch (const sdbus::Error&) {
+        return {};
+    }
+}
+
+// What was refused, so an operator can see why a run was not answered. Only
+// request metadata: no secret is read before the lock, so none can be logged.
+void logRefusal(const char* method, const std::string& kind, const std::string& purpose, const std::string& pinKind,
+                const std::string& pinId, bool expectedPinIdSet)
+{
+    std::fprintf(stderr,
+                 "librescrs-pinentry-test: %s refused (cancelled): kind=%s purpose=%s pin_kind=%s pin_id=%s%s\n",
+                 method, kind.c_str(), purpose.c_str(), pinKind.c_str(), pinId.c_str(),
+                 expectedPinIdSet ? "" : " (no expected pin_id configured)");
+}
+
 } // namespace
 
 EnvPrompterService::EnvPrompterService(sdbus::IConnection& connection, sdbus::ObjectPath path)
@@ -82,51 +119,43 @@ EnvPrompterService::buildSecretReply(const std::string& kind, const std::map<std
             std::string{});
     }
 
-    const char* envVar = nullptr;
-    std::atomic<bool>* guard = nullptr;
-    if (kind == PrompterWire::kKindPin) {
-        envVar = "LIBRESCRS_TEST_PIN";
-        guard = &m_pinFailed;
-    } else if (kind == PrompterWire::kKindCan) {
-        envVar = "LIBRESCRS_TEST_CAN";
-        guard = &m_canFailed;
-    } else if (kind == PrompterWire::kKindMrz) {
-        envVar = "LIBRESCRS_TEST_MRZ";
-        guard = &m_mrzFailed;
-    } else {
-        return errorReply("unrecognised secret kind");
+    // The lock, BEFORE any secret is read: this prompter answers one request
+    // only -- a PIN to use, of role "user", whose identity is the one the
+    // operator verified beforehand. Anything else is cancelled: a wrong
+    // routing must never receive the test PIN, since presenting it to another
+    // PIN of the card can change the card for good.
+    const std::string purpose = optionString(options, PrompterWire::kOptPurpose);
+    const std::string pinKind = optionString(options, PrompterWire::kOptPinKind);
+    const std::string pinId = optionString(options, PrompterWire::kOptPinId);
+    const auto expectedPinId = envValue(kExpectedPinIdVar);
+    const bool expected = kind == PrompterWire::kKindPin &&
+                          purpose == PrompterWire::purposeToken(PrompterWire::PromptPurpose::Use) &&
+                          pinKind == "user" && expectedPinId.has_value() && pinId == *expectedPinId;
+    if (!expected) {
+        logRefusal("RequestSecret", kind, purpose, pinKind, pinId, expectedPinId.has_value());
+        return cancelledReply();
     }
 
-    // SPLIT OF RESPONSIBILITY -- read before trusting this to cover PIN:
-    // this guard is real and symmetric across pin/can/mrz, but a real
-    // agent-driven run only ever attaches `attempt` to CAN/MRZ requests
-    // (CredentialCache::applyRetryContext; PIN/PUK never reach it). The
-    // signing PIN is prompted fresh every operation by SignFlow /
-    // BatchSignFlow / RawCryptoFlow / KeyActivationFlow with no `attempt`
-    // ever set, so guard-tripping for "pin" below only happens if a caller
-    // hand-injects `attempt` (as EnvPrompterServiceTest does, to exercise the
-    // mechanism) -- it does not happen from real agent traffic. PIN
-    // burn-through protection against a real card's retry counter is the
-    // GTEST harness's g_pinFailed + SKIP_IF_PIN_FAILED() + 3-retry discipline
-    // in the test bodies, not this guard. See EnvPrompterService.h for the
-    // full explanation.
-    if (guard->load(std::memory_order_relaxed)) {
-        return errorReply("test prompter: refusing " + kind +
-                          " -- a prior attempt for this kind was already rejected this run (burn-through guard)");
+    // The real agent never attaches `attempt` to a PIN request (see the class
+    // doc): this guard trips only on a hand-injected retry signal. A real
+    // card's retry counter is protected by the lock above and the harness's
+    // own discipline, not by this guard.
+    if (m_pinFailed.load(std::memory_order_relaxed)) {
+        return errorReply("test prompter: refusing pin -- a prior attempt was already rejected this run "
+                          "(burn-through guard)");
     }
     if (isRetryPrompt(options)) {
         // The card rejected what we handed out last time. Trip the guard
-        // BEFORE refusing so every later request for this kind in this
-        // process also refuses -- mirrors g_pinFailed's "never present the
-        // secret again after the first rejection," generalised to CAN/MRZ.
-        guard->store(true, std::memory_order_relaxed);
-        return errorReply("test prompter: refusing to retry " + kind +
-                          " after a rejected attempt (burn-through guard)");
+        // BEFORE refusing so every later request in this process also refuses
+        // -- mirrors g_pinFailed's "never present the secret again after the
+        // first rejection."
+        m_pinFailed.store(true, std::memory_order_relaxed);
+        return errorReply("test prompter: refusing to retry pin after a rejected attempt (burn-through guard)");
     }
 
-    const auto value = envValue(envVar);
+    const auto value = envValue(kTestPinVar);
     if (!value) {
-        return errorReply(std::string{"test prompter: no test secret configured ("} + envVar + " unset)");
+        return errorReply(std::string{"test prompter: no test secret configured ("} + kTestPinVar + " unset)");
     }
 
     const int fd = makeSealedSecretFd(*value);
@@ -139,8 +168,7 @@ EnvPrompterService::buildSecretReply(const std::string& kind, const std::map<std
 }
 
 std::tuple<std::string, sdbus::UnixFd, sdbus::UnixFd, std::string>
-EnvPrompterService::buildSecretsReply(const std::string& /*kind*/,
-                                      const std::map<std::string, sdbus::Variant>& /*options*/)
+EnvPrompterService::buildSecretsReply(const std::string& kind, const std::map<std::string, sdbus::Variant>& options)
 {
     const pid_t ownerPid = authorizeCaller("RequestSecrets");
     sdbus::UnixFd primary{makeEmptySealedFd(), sdbus::adopt_fd};
@@ -150,10 +178,12 @@ EnvPrompterService::buildSecretsReply(const std::string& /*kind*/,
             std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Unauthorized)},
             std::move(primary), std::move(secondary), std::string{});
     }
-    // change_pin is not modelled by this env-driven prompter (see header).
-    return std::make_tuple(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Error)},
-                           std::move(primary), std::move(secondary),
-                           std::string{"change_pin is not supported by the env-driven test prompter"});
+    // A change form is never the expected request (see the lock above).
+    logRefusal("RequestSecrets", kind, optionString(options, PrompterWire::kOptPurpose),
+               optionString(options, PrompterWire::kOptPinKind), optionString(options, PrompterWire::kOptPinId),
+               envValue(kExpectedPinIdVar).has_value());
+    return std::make_tuple(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Cancelled)},
+                           std::move(primary), std::move(secondary), std::string{});
 }
 
 void EnvPrompterService::RequestSecret(sdbus::Result<std::string, sdbus::UnixFd, std::string>&& result,
@@ -177,8 +207,8 @@ void EnvPrompterService::Reset()
     (void)authorizeCaller("Reset");
 }
 
-void EnvPrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string /*kind*/,
-                                    std::map<std::string, sdbus::Variant> /*options*/)
+void EnvPrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
+                                    std::map<std::string, sdbus::Variant> options)
 {
     // The caller gate of every method here. Reset and Cancel do nothing
     // either way, so for them the gate only logs a rejection; ShowNotice
@@ -188,7 +218,10 @@ void EnvPrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::st
             std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Unauthorized)});
         return;
     }
-    result.returnResults(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Error)});
+    // A notice is never the expected request.
+    logRefusal("ShowNotice", kind, {}, optionString(options, PrompterWire::kOptPinKind),
+               optionString(options, PrompterWire::kOptPinId), envValue(kExpectedPinIdVar).has_value());
+    result.returnResults(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Cancelled)});
 }
 
 uint32_t EnvPrompterService::ProtocolVersion()

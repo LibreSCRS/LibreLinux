@@ -405,3 +405,31 @@ TEST(PromptDialogReaderChrome, TheReaderRowIsTrustedChromeNotClientSuppliedFrami
     ASSERT_NE(label, nullptr);
     EXPECT_EQ(label->textFormat(), Qt::PlainText) << "defence in depth: the reader row renders inert";
 }
+
+// The key and card lines are agent-owned (read from the card and the key's
+// certificate): they sit with the trusted lines, never inside the box that
+// frames what an application supplied, and render inert.
+TEST(PromptDialogClientChrome, KeyAndCardLinesAreTrustedPlainText)
+{
+    int argc = 1;
+    const char* argv[] = {"chrome-test"};
+    QApplication app(argc, const_cast<char**>(argv));
+
+    PromptDialog::Options opts = optsWith(QStringLiteral("test-client"), QStringLiteral("signature"));
+    opts.purpose = LibreLinux::PrompterWire::PromptPurpose::Use;
+    opts.pinKind = QStringLiteral("sign");
+    opts.keyLabel = QStringLiteral("<b>Test Sign Key</b>");
+    opts.cardLabel = QStringLiteral("<i>Test Holder</i>");
+    PromptDialog dlg(PromptDialog::Kind::Pin, opts, nullptr);
+
+    auto* group = dlg.findChild<QGroupBox*>(QStringLiteral("clientSuppliedGroup"));
+    ASSERT_NE(group, nullptr);
+    for (const char* name : {"keyLabel", "cardLabel", "pinRoleLabel"}) {
+        EXPECT_EQ(group->findChild<QLabel*>(QString::fromLatin1(name)), nullptr) << name << " is not client-supplied";
+        auto* label = dlg.findChild<QLabel*>(QString::fromLatin1(name));
+        ASSERT_NE(label, nullptr) << name;
+        EXPECT_EQ(label->textFormat(), Qt::PlainText) << name;
+    }
+    EXPECT_TRUE(dlg.findChild<QLabel*>(QStringLiteral("keyLabel"))->text().contains(QStringLiteral("<b>")))
+        << "markup in a card label is shown literally";
+}

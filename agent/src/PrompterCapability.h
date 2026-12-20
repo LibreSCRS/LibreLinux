@@ -26,8 +26,10 @@ namespace LibreSCRS::Agent {
 namespace PrompterCapability {
 
 /// The lowest contract this agent can work with. It equals what this tree's
-/// prompter publishes: the agent needs the addressed dismissal, the prompt id,
-/// the entry deadline and the expiry reply word, and they all arrived together.
+/// prompter publishes: besides the addressed dismissal and the entry deadline,
+/// the agent needs every PIN dialog to say what it is for and whose secret it
+/// takes, and it shows notices. A version-2 helper would drop those keys and
+/// show a bare heading again, so it is refused like any older one.
 inline constexpr std::uint32_t kRequiredVersion = LibreLinux::PrompterWire::kProtocolVersion;
 
 /// @param reported the prompter's ProtocolVersion, or nullopt when the property

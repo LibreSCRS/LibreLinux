@@ -27,6 +27,7 @@ class PromProbe : public org::librescrs::Prompter1_proxy
 public:
     PromProbe(sdbus::IProxy& proxy) : org::librescrs::Prompter1_proxy(proxy) {}
     using org::librescrs::Prompter1_proxy::RequestSecrets;
+    using org::librescrs::Prompter1_proxy::ShowNotice;
 };
 
 // The generated proxy must expose RequestSecrets(kind, options) returning the
@@ -36,6 +37,14 @@ static_assert(std::is_same_v<decltype(std::declval<PromProbe&>().RequestSecrets(
                                  std::declval<const std::map<std::string, sdbus::Variant>&>())),
                              std::tuple<std::string, sdbus::UnixFd, sdbus::UnixFd, std::string>>,
               "RequestSecrets wire shape drifted from (s status, h primary_fd, h secondary_fd, s user_message)");
+
+// A notice carries no secret in either direction: ShowNotice(kind, options)
+// answers a status word and nothing else, so no fd can come back.
+static_assert(std::is_same_v<decltype(std::declval<PromProbe&>().ShowNotice(
+                                 std::declval<const std::string&>(),
+                                 std::declval<const std::map<std::string, sdbus::Variant>&>())),
+                             std::string>,
+              "ShowNotice wire shape drifted from (s status)");
 
 } // namespace
 
@@ -54,4 +63,6 @@ TEST(RequestSecretsXml, ChangePinWireVocabularyIsPinned)
     EXPECT_STREQ(wire::kOptNewMaxLength, "new_max_length");
     EXPECT_STREQ(wire::kOptCardLabel, "card_label");
     EXPECT_STREQ(wire::kOptPinLabel, "pin_label");
+    EXPECT_STREQ(wire::kOptNewPinOptional, "new_pin_optional");
+    EXPECT_EQ(wire::replyStatusToken(wire::PromptReplyStatus::OkNoNew), "ok_no_new");
 }

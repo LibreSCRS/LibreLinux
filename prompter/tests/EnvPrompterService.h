@@ -18,43 +18,39 @@
 namespace LibreLinux::Prompter {
 
 /// Headless @c org.librescrs.Prompter1 implementation for end-to-end tests:
-/// answers @c RequestSecret from @c LIBRESCRS_TEST_PIN / @c LIBRESCRS_TEST_CAN
-/// / @c LIBRESCRS_TEST_MRZ instead of raising a dialog. Built ONLY into the
-/// test tree (`prompter/tests/`), which carries no `install()` rule for it —
-/// the packaged prompter selection is file-only config
-/// (`org.librescrs.Prompter1.service.in`'s `Exec=` line, always
+/// answers ONE request instead of raising a dialog -- @c RequestSecret("pin")
+/// with @c purpose "use", @c pin_kind "user" and a @c pin_id equal to
+/// @c LIBRESCRS_TEST_PIN_ID -- from @c LIBRESCRS_TEST_PIN. Every other request
+/// (another purpose, role or PIN identity, no expected identity configured,
+/// any other kind, @c change_pin, @c ShowNotice) is answered "cancelled" and
+/// logged without any secret. Those two are the only variables it reads.
+///
+/// Why a lock and not "any PIN request": the test PIN belongs to ONE PIN of
+/// the card. Were the agent to route it to another -- a signing PIN still on
+/// its issuance value, say -- one presentation could change the card for
+/// good, and "one attempt" protects nothing against the first wrong one. The
+/// operator records the expected identity (not a secret) after reading it from
+/// the card, and this prompter hands the PIN to that identity only.
+///
+/// Built ONLY into the test tree (`prompter/tests/`), which carries no
+/// `install()` rule for it -- the packaged prompter selection is file-only
+/// config (`org.librescrs.Prompter1.service.in`'s `Exec=` line, always
 /// `librescrs-pinentry-kde`), so this binary is reachable only by a test
 /// harness or a lab operator that starts it explicitly on a bus, never by
 /// production D-Bus activation.
 ///
 /// Same binary-identity trust gate as the production prompter
-/// (@ref CallerAuthorizer) — a lab run authorises the real agent via the
+/// (@ref CallerAuthorizer) -- a lab run authorises the real agent via the
 /// @c LIBRELINUX_TESTING env-override escape hatch, so the trust boundary is
 /// never silently bypassed just because this is a test tool.
 ///
 /// Burn-through guard (mirrors the @c g_pinFailed test-guard pattern the HW
-/// smoke suites use): the wire's `attempt` option (set by
-/// @c CredentialCache::applyRetryContext) present on a request means the
-/// PREVIOUS answer for that secret kind was rejected by the card. Rather than
-/// resupply the same env secret blindly, this service refuses every later
-/// request for that kind for the remainder of the process's life, exactly
-/// like "abort after the first failure, never present the secret again."
-///
-/// SCOPE — read before assuming this protects PIN too: the guard is fully
-/// effective for CAN/MRZ, the only kinds @c CredentialCache::requestCredential
-/// ever attaches `attempt` to (PIN/PUK short-circuit to an error before
-/// reaching @c applyRetryContext — see @c CredentialCache.h). The signing PIN
-/// is built fresh by @c SignFlow / @c BatchSignFlow / @c RawCryptoFlow /
-/// @c KeyActivationFlow with a default-constructed @c PromptOptions; none of
-/// them ever set `attempt`, because PIN is never cached and is never routed
-/// through @c CredentialCache in the first place. So in a real agent-driven
-/// run this guard NEVER trips for PIN: a wrong @c LIBRESCRS_TEST_PIN is
-/// resupplied on every new signing operation with nothing here to stop it
-/// from burning a real card's PIN retry counter. PIN burn-through protection
-/// is the CALLER's responsibility — the GTEST harness's own @c g_pinFailed +
-/// @c SKIP_IF_PIN_FAILED() + 3-retries-before-permanent-block discipline in
-/// the test bodies (this project's CRITICAL Test Safety rule) — not this
-/// guard.
+/// smoke suites use): the wire's `attempt` option on an expected request means
+/// the previous answer was rejected by the card, and every later request is
+/// refused for the rest of the process's life. The real agent never attaches
+/// `attempt` to a PIN request -- the PIN is prompted fresh by every key
+/// operation -- so in a real run this guard does not trip; the lock above and
+/// the harness's own discipline are what protect a card's retry counter.
 class EnvPrompterService final : public sdbus::AdaptorInterfaces<org::librescrs::Prompter1_adaptor>
 {
 public:
@@ -76,10 +72,7 @@ private:
     std::tuple<std::string, sdbus::UnixFd, std::string>
     buildSecretReply(const std::string& kind, const std::map<std::string, sdbus::Variant>& options);
 
-    // change_pin (current + new PIN) is out of scope for this env-driven
-    // prompter — no LIBRESCRS_TEST_* pair models it — so this always refuses,
-    // matching PrompterClientBase's own default-Error contract for a backend
-    // that never wired multi-secret prompting.
+    // A change form is never the expected request: always "cancelled".
     void RequestSecrets(sdbus::Result<std::string, sdbus::UnixFd, sdbus::UnixFd, std::string>&& result,
                         std::string kind, std::map<std::string, sdbus::Variant> options) override;
 
@@ -93,7 +86,7 @@ private:
     // No window is ever raised here, so there is nothing to sweep.
     void Reset() override;
 
-    // No notice is modelled here: every one is answered "error".
+    // A notice is never the expected request: always "cancelled".
     void ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
                     std::map<std::string, sdbus::Variant> options) override;
 
@@ -104,17 +97,11 @@ private:
     // material) on any rejection.
     [[nodiscard]] pid_t authorizeCaller(const char* method);
 
-    // Per-kind burn-through guard: true once a retry (the wire's `attempt`
-    // option > 0) was observed for that kind — every later request for it is
-    // refused for the rest of the process's life. m_canFailed/m_mrzFailed are
-    // the ones a real agent-driven run actually exercises. m_pinFailed exists
-    // for symmetry and only trips if something explicitly hands this service
-    // an `attempt` on a "pin" request (e.g. a hand-injected test payload) —
-    // the real agent never does that (see the class doc above), so treat
-    // m_pinFailed as inert in practice, not as PIN protection.
+    // Burn-through guard: true once a retry (the wire's `attempt` option > 0)
+    // was observed on an expected request; every later request is refused for
+    // the rest of the process's life. Inert in a real agent-driven run (see
+    // the class doc).
     std::atomic<bool> m_pinFailed{false};
-    std::atomic<bool> m_canFailed{false};
-    std::atomic<bool> m_mrzFailed{false};
 };
 
 } // namespace LibreLinux::Prompter

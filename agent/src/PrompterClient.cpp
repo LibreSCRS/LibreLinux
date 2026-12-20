@@ -97,15 +97,29 @@ ParsedStatus parseRequestSecretStatus(std::string_view raw, bool mrzAlternativeO
     return ParsedStatus{status, std::nullopt};
 }
 
-std::map<std::string, sdbus::Variant> buildOptionsDict(const PromptOptions& options)
+void emplaceText(std::map<std::string, sdbus::Variant>& dict, const char* key, const std::string& value)
 {
-    std::map<std::string, sdbus::Variant> dict;
+    if (!value.empty()) {
+        dict.emplace(key, sdbus::Variant{value});
+    }
+}
+
+void emplaceCount(std::map<std::string, sdbus::Variant>& dict, const char* key,
+                  const std::optional<std::uint32_t>& value)
+{
+    if (value.has_value()) {
+        dict.emplace(key, sdbus::Variant{*value});
+    }
+}
+
+// The keys every window carries: its address, its deadline, the reader, and who
+// asks about what.
+void emplaceWindowChrome(std::map<std::string, sdbus::Variant>& dict, const PromptOptions& options)
+{
     // The identity this prompt answers to. Omitted when unstamped, exactly like
     // every other optional key -- a prompter then simply has no name to dismiss
     // it by.
-    if (!options.promptId.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{options.promptId});
-    }
+    emplaceText(dict, LibreLinux::PrompterWire::kOptPromptId, options.promptId);
     // A DURATION the prompter starts when it shows the window, so what elapses
     // is exactly what the holder sees counting down. Omitted at 0 like every
     // other optional key -- 0 must never read as an instant expiry.
@@ -113,18 +127,56 @@ std::map<std::string, sdbus::Variant> buildOptionsDict(const PromptOptions& opti
         dict.emplace(LibreLinux::PrompterWire::kOptDeadlineMs, sdbus::Variant{options.deadlineMs});
     }
     emplaceReaderIdentity(dict, options);
-    if (!options.title.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptTitle, sdbus::Variant{options.title});
+    emplaceText(dict, LibreLinux::PrompterWire::kOptRequester, options.requester);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptArtifact, options.artifact);
+}
+
+// The heading and the text of a window with an entry field. A notice composes
+// its own from its kind, so it carries neither.
+void emplaceEntryText(std::map<std::string, sdbus::Variant>& dict, const PromptOptions& options)
+{
+    emplaceText(dict, LibreLinux::PrompterWire::kOptTitle, options.title);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptDescription, options.description);
+}
+
+// The secret typed into the first field and what it concerns: shared by the
+// PIN dialog and the notice.
+void emplaceSecretIdentity(std::map<std::string, sdbus::Variant>& dict, const PromptOptions& options)
+{
+    emplaceText(dict, LibreLinux::PrompterWire::kOptPinKind, options.pinKind);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptPinId, options.pinId);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptPinLabel, options.pinLabel);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptCardLabel, options.cardLabel);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptKeyLabel, options.keyLabel);
+}
+
+// The PIN dialog keys, the same on the single field and the change form. The
+// purpose is sent only when set: the agent library raises no PIN dialog
+// without one, and the transport does not invent one.
+void emplacePinDialogKeys(std::map<std::string, sdbus::Variant>& dict, const PromptOptions& options)
+{
+    if (options.purpose.has_value()) {
+        dict.emplace(LibreLinux::PrompterWire::kOptPurpose,
+                     sdbus::Variant{std::string{LibreLinux::PrompterWire::purposeToken(*options.purpose)}});
     }
-    if (!options.description.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptDescription, sdbus::Variant{options.description});
+    emplaceSecretIdentity(dict, options);
+    emplaceCount(dict, LibreLinux::PrompterWire::kOptRetriesLeft, options.retriesLeft);
+    emplaceCount(dict, LibreLinux::PrompterWire::kOptRetriesMax, options.retriesMax);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptTargetPinKind, options.targetPinKind);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptTargetPinLabel, options.targetPinLabel);
+    emplaceCount(dict, LibreLinux::PrompterWire::kOptUsesLeft, options.usesLeft);
+    emplaceCount(dict, LibreLinux::PrompterWire::kOptUnblocksLeft, options.unblocksLeft);
+    if (options.keyActivation.has_value()) {
+        dict.emplace(LibreLinux::PrompterWire::kOptKeyActivation,
+                     sdbus::Variant{std::string{LibreLinux::PrompterWire::keyActivationToken(*options.keyActivation)}});
     }
-    if (!options.requester.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptRequester, sdbus::Variant{options.requester});
-    }
-    if (!options.artifact.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptArtifact, sdbus::Variant{options.artifact});
-    }
+}
+
+std::map<std::string, sdbus::Variant> buildOptionsDict(const PromptOptions& options)
+{
+    std::map<std::string, sdbus::Variant> dict;
+    emplaceWindowChrome(dict, options);
+    emplaceEntryText(dict, options);
     if (!options.artifacts.empty()) {
         // UNTRUSTED per-document display names (BatchSignFlow's consent
         // prompt) — a documented `as` key, distinct from the TRUSTED
@@ -138,15 +190,14 @@ std::map<std::string, sdbus::Variant> buildOptionsDict(const PromptOptions& opti
     if (options.maxLength > 0) {
         dict.emplace(LibreLinux::PrompterWire::kOptMaxLength, sdbus::Variant{options.maxLength});
     }
+    emplacePinDialogKeys(dict, options);
     // Retry context (CredentialCache::applyRetryContext): both stay at their
     // default on the first-ever prompt for a card, so both are omitted then —
     // exactly like every other optional key above.
     if (options.attempt > 0) {
         dict.emplace(LibreLinux::PrompterWire::kOptAttempt, sdbus::Variant{options.attempt});
     }
-    if (!options.lastError.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptLastError, sdbus::Variant{options.lastError});
-    }
+    emplaceText(dict, LibreLinux::PrompterWire::kOptLastError, options.lastError);
     // Opt-in to an in-dialog switch to an alternative credential form. Omitted
     // whenever the caller sets none, so every existing caller's dictionary is
     // byte-identical to before; a prompter that predates the key simply drops
@@ -163,58 +214,53 @@ std::map<std::string, sdbus::Variant> buildOptionsDict(const PromptOptions& opti
     return dict;
 }
 
-// Options dictionary for the change_pin dialog. The display chrome (title /
-// description / requester / artifact) marshals exactly as the single-secret
-// path; the length bounds differ. RequestSecrets exposes PER-ROLE bounds
-// (primary_* for the current-PIN field, new_* for the new + confirm fields),
-// while the seam carries ONE (min, max) pair — so it maps onto both roles: the
-// same policy applies to the current and the new PIN. The single-secret
-// min_length/max_length keys are deliberately NOT sent (the change_pin dialog
-// ignores them). The display-only labels the dialog consumes — card_label
-// (the card/token the change applies to) and pin_label (the PIN role being
-// changed) — cross here; the title is left to the prompter's localized action
-// title unless a caller explicitly set one.
+// Options dictionary for the change_pin dialog. Each field is bounded by its
+// own record: minLength/maxLength bound the FIRST field (the old PIN, the
+// transport PIN or the PUK) and go out as primary_*; newMinLength/newMaxLength
+// bound the new PIN and its confirmation and go out as new_*. The two differ
+// whenever the first field is a PUK, and a bound that is not set is absent,
+// never borrowed from the other field. The single-field min_length/max_length
+// keys are not sent. The title is left to the prompter, which composes it
+// from the purpose, unless a caller explicitly set one.
 std::map<std::string, sdbus::Variant> buildChangePinOptionsDict(const PromptOptions& options)
 {
     std::map<std::string, sdbus::Variant> dict;
-    // The identity this prompt answers to. Omitted when unstamped, exactly like
-    // every other optional key -- a prompter then simply has no name to dismiss
-    // it by.
-    if (!options.promptId.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{options.promptId});
-    }
-    // A DURATION the prompter starts when it shows the window, so what elapses
-    // is exactly what the holder sees counting down. Omitted at 0 like every
-    // other optional key -- 0 must never read as an instant expiry.
-    if (options.deadlineMs > 0) {
-        dict.emplace(LibreLinux::PrompterWire::kOptDeadlineMs, sdbus::Variant{options.deadlineMs});
-    }
-    emplaceReaderIdentity(dict, options);
-    if (!options.title.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptTitle, sdbus::Variant{options.title});
-    }
-    if (!options.description.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptDescription, sdbus::Variant{options.description});
-    }
-    if (!options.requester.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptRequester, sdbus::Variant{options.requester});
-    }
-    if (!options.artifact.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptArtifact, sdbus::Variant{options.artifact});
-    }
-    if (!options.cardLabel.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptCardLabel, sdbus::Variant{options.cardLabel});
-    }
-    if (!options.pinLabel.empty()) {
-        dict.emplace(LibreLinux::PrompterWire::kOptPinLabel, sdbus::Variant{options.pinLabel});
-    }
+    emplaceWindowChrome(dict, options);
+    emplaceEntryText(dict, options);
     if (options.minLength > 0) {
         dict.emplace(LibreLinux::PrompterWire::kOptPrimaryMinLength, sdbus::Variant{options.minLength});
-        dict.emplace(LibreLinux::PrompterWire::kOptNewMinLength, sdbus::Variant{options.minLength});
     }
     if (options.maxLength > 0) {
         dict.emplace(LibreLinux::PrompterWire::kOptPrimaryMaxLength, sdbus::Variant{options.maxLength});
-        dict.emplace(LibreLinux::PrompterWire::kOptNewMaxLength, sdbus::Variant{options.maxLength});
+    }
+    if (options.newMinLength > 0) {
+        dict.emplace(LibreLinux::PrompterWire::kOptNewMinLength, sdbus::Variant{options.newMinLength});
+    }
+    if (options.newMaxLength > 0) {
+        dict.emplace(LibreLinux::PrompterWire::kOptNewMaxLength, sdbus::Variant{options.newMaxLength});
+    }
+    // Sent only when true: a request that did not allow it does not say so.
+    if (options.newPinOptional) {
+        dict.emplace(LibreLinux::PrompterWire::kOptNewPinOptional, sdbus::Variant{true});
+    }
+    emplacePinDialogKeys(dict, options);
+    return dict;
+}
+
+// Options dictionary for a notice: the window chrome, the secret and key it
+// concerns, and the card's guidance. Nothing that titles or bounds an entry
+// field, and no purpose -- a notice asks for nothing. How the PIN can be
+// recovered rides the blocked-PIN notice alone.
+std::map<std::string, sdbus::Variant> buildNoticeOptionsDict(LibreLinux::PrompterWire::NoticeKind kind,
+                                                             const PromptOptions& options)
+{
+    std::map<std::string, sdbus::Variant> dict;
+    emplaceWindowChrome(dict, options);
+    emplaceSecretIdentity(dict, options);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptGuidanceKey, options.guidanceKey);
+    emplaceText(dict, LibreLinux::PrompterWire::kOptGuidanceFallback, options.guidanceFallback);
+    if (kind == LibreLinux::PrompterWire::NoticeKind::PinBlocked) {
+        emplaceText(dict, LibreLinux::PrompterWire::kOptRecovery, options.recovery);
     }
     return dict;
 }
@@ -349,8 +395,9 @@ bool PrompterClient::refuseUnlessUsable(Result& result)
         return false;
     case Usability::TooOld:
         // Not a failure of the helper: it is running and serving, it simply
-        // predates the addressed cancel, so a prompt raised now could never be
-        // dismissed. A capability gap, and one the holder can clear.
+        // predates the contract this agent speaks -- it would drop what a
+        // dialog is for and whose PIN it takes, and could show no notice. A
+        // capability gap, and one the holder can clear.
         result.status = PromptStatus::HelperTooOld;
         result.userMessage = "the credential window helper is out of date";
         return true;
@@ -479,7 +526,10 @@ PinChangePromptResult PrompterClient::requestPinChange(const PromptOptions& opti
     }
 
     auto& [rawStatus, primaryFd, secondaryFd, userMessage] = reply;
-    result.status = parseStatus(rawStatus);
+    const PromptReplyStatus word = replyStatusOf(rawStatus);
+    // "ok_no_new" is success only for the request that allowed the new PIN to
+    // stay unentered; to any other it is an error, like a word never invited.
+    result.status = pinChangeStatusFor(word, options.newPinOptional);
     result.userMessage = std::move(userMessage);
 
     if (result.status != PromptStatus::Ok) {
@@ -508,9 +558,66 @@ PinChangePromptResult PrompterClient::requestPinChange(const PromptOptions& opti
         return result;
     }
 
+    // "Keep the PIN" is said by its own word and nothing else. That word with a
+    // new PIN in the second fd, or "ok" with an empty one, is malformed, and
+    // nothing of it is passed on: an empty secret is no signal.
+    const bool keptCurrent = word == PromptReplyStatus::OkNoNew;
+    if (keptCurrent != newPin->empty()) {
+        log::warnf("PrompterClient: change_pin answered '{}' with a {} new PIN; refused", rawStatus,
+                   newPin->empty() ? "missing" : "present");
+        result.status = PromptStatus::Error;
+        return result;
+    }
+
     result.current = std::move(*current);
-    result.newPin = std::move(*newPin);
+    if (keptCurrent) {
+        result.newPinEntered = false;
+    } else {
+        result.newPin = std::move(*newPin);
+    }
     return result;
+}
+
+PromptStatus PrompterClient::showNotice(LibreLinux::PrompterWire::NoticeKind kind, const PromptOptions& options)
+{
+    // Same refusal as every window: a notice is a window too, and one this
+    // helper could not be told to close would stand with nobody to close it.
+    PromptResult refusal;
+    if (refuseUnlessUsable(refusal)) {
+        return refusal.status;
+    }
+
+    const std::string_view kindWord = LibreLinux::PrompterWire::noticeKindToken(kind);
+    if (kindWord.empty()) {
+        log::warn("PrompterClient: a notice of a kind this build cannot name is not shown");
+        return PromptStatus::Error;
+    }
+
+    // One status word comes back and nothing else: a notice carries no secret
+    // in either direction. Issued raw to carry the interactive budget -- the
+    // holder reads it at their own pace.
+    std::string rawStatus;
+    try {
+        auto connection = sdbus::createSessionBusConnection();
+        Impl call(*connection, m_serviceName, m_objectPath);
+        call.proxy()
+            .callMethod("ShowNotice")
+            .onInterface(org::librescrs::Prompter1_proxy::INTERFACE_NAME)
+            .withTimeout(m_interactiveBudget)
+            .withArguments(std::string{kindWord}, buildNoticeOptionsDict(kind, options))
+            .storeResultsTo(rawStatus);
+    } catch (const sdbus::Error& e) {
+        log::warnf("PrompterClient: D-Bus call ShowNotice({}) failed: {}", kindWord, e.getMessage());
+        // Dismiss the possibly-orphaned notice, as for a secret window.
+        cancel(options.promptId);
+        return PromptStatus::Error;
+    } catch (const std::exception& e) {
+        log::warnf("PrompterClient: ShowNotice({}) threw: {}", kindWord, e.what());
+        return PromptStatus::Error;
+    }
+    // The success words of the secret requests are errors here: nothing was
+    // offered that they could answer.
+    return parseStatus(rawStatus);
 }
 
 } // namespace LibreSCRS::Agent

@@ -220,6 +220,110 @@ libreagent_gtest_discover_tests(PrompterAuthIntegrationTest
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;${LIBREAGENT_PRIVATE_BUS_ENV}"
     PROPERTIES TIMEOUT 180)
 
+# What a PIN dialog says it is for: the heading from purpose and role, the
+# key, card, retry, cost, permanence and activation lines, the keep choice --
+# and, over a private bus against the real PrompterService, that a PIN request
+# without a known purpose raises no window and that the keep choice answers
+# "ok_no_new".
+qt_add_executable(PromptDialogPurposeTest
+    PromptDialogPurposeTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PrompterService.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PrompterService.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptRegistry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptRegistry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CallerAuthorizer.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CallerAuthorizer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptDialog.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptDialog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/InputWidgetBase.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/InputWidgetBase.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PinInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PinInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CanInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CanInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/MrzInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/MrzInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ChangePinInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ChangePinInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/SecretMemfd.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/SecretMemfd.cpp
+    ${_gen_header}
+    ${_test_prompter_proxy})
+
+target_include_directories(PromptDialogPurposeTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${_gen_dir}
+    ${_test_gen_dir})
+
+target_compile_definitions(PromptDialogPurposeTest PRIVATE
+    LIBRELINUX_TESTING
+    LIBRESCRS_AGENT_BINARY_PATH="${LIBRESCRS_AGENT_BINARY_PATH}")
+
+target_link_libraries(PromptDialogPurposeTest PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Test
+    KF6::I18n
+    SDBusCpp::sdbus-c++
+    LibreSCRS::Secure
+    GTest::gtest
+    GTest::gtest_main)
+
+libreagent_private_session_bus(PromptDialogPurposeTest)
+libreagent_gtest_discover_tests(PromptDialogPurposeTest
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;${LIBREAGENT_PRIVATE_BUS_ENV}"
+    PROPERTIES TIMEOUT 120)
+
+# The notice: a PromptDialog kind with no entry field -- its sentence per kind
+# and recovery, the card's guidance, the shared chrome, and its answers (ok,
+# cancelled by prompt id, timeout, error for an unknown kind) through the
+# service's notice path past the caller gate. No bus needed.
+qt_add_executable(PromptDialogNoticeTest
+    PromptDialogNoticeTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PrompterService.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PrompterService.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptRegistry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptRegistry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CallerAuthorizer.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CallerAuthorizer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptDialog.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PromptDialog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/InputWidgetBase.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/InputWidgetBase.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PinInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/PinInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CanInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/CanInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/MrzInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/MrzInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ChangePinInputWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ChangePinInputWidget.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/SecretMemfd.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/SecretMemfd.cpp
+    ${_gen_header})
+
+target_include_directories(PromptDialogNoticeTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${_gen_dir})
+
+target_compile_definitions(PromptDialogNoticeTest PRIVATE
+    LIBRESCRS_AGENT_BINARY_PATH="${LIBRESCRS_AGENT_BINARY_PATH}")
+
+target_link_libraries(PromptDialogNoticeTest PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Test
+    KF6::I18n
+    SDBusCpp::sdbus-c++
+    LibreSCRS::Secure
+    GTest::gtest
+    GTest::gtest_main)
+
+libreagent_gtest_discover_tests(PromptDialogNoticeTest
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # Pins the reject-from-outside contract for PromptDialog. No production
 # source change is required (QDialog::reject is already a slot); this test
 # would catch a future override that silently breaks the cancel path.
@@ -421,25 +525,30 @@ libreagent_gtest_discover_tests(PrompterMultiFieldTest
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;${LIBREAGENT_PRIVATE_BUS_ENV}"
     PROPERTIES TIMEOUT 120)
 
-# Serbian catalog RESOLUTION: proves the sr Cyrillic-primary
-# catalog actually resolves at runtime through ki18n — not merely that the .po
-# exists. Compile the sr catalog into a PRIVATE XDG data tree laid out exactly
-# like a system install (<root>/locale/sr/LC_MESSAGES/<domain>.mo); the test
+# Serbian catalog RESOLUTION: proves both Serbian catalogs (Cyrillic, primary,
+# and Latin) actually resolve at runtime through ki18n — not merely that the
+# .po files exist. Compile each into a PRIVATE XDG data tree laid out exactly
+# like a system install (<root>/locale/<lang>/LC_MESSAGES/<domain>.mo); the test
 # prepends <root> to XDG_DATA_DIRS so KLocalizedString finds it through the
 # standard QStandardPaths::GenericDataLocation lookup (stable across ki18n
 # versions, no system-wide install, no version-fragile addDomainLocaleDir).
 find_program(MSGFMT_EXECUTABLE NAMES msgfmt)
 if(MSGFMT_EXECUTABLE)
     set(_cat_locale_root "${CMAKE_CURRENT_BINARY_DIR}/test-locale")
-    set(_cat_sr_mo "${_cat_locale_root}/locale/sr/LC_MESSAGES/librescrs-pinentry-kde.mo")
-    add_custom_command(
-        OUTPUT "${_cat_sr_mo}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${_cat_locale_root}/locale/sr/LC_MESSAGES"
-        COMMAND ${MSGFMT_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../po/sr/librescrs-pinentry-kde.po" -o "${_cat_sr_mo}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../po/sr/librescrs-pinentry-kde.po"
-        COMMENT "Compiling sr prompter catalog for PromptCatalogResolutionTest"
-        VERBATIM)
-    add_custom_target(PromptCatalogResolutionTest_catalog DEPENDS "${_cat_sr_mo}")
+    set(_cat_mos)
+    foreach(_cat_lang sr sr@latin)
+        set(_cat_po "${CMAKE_CURRENT_SOURCE_DIR}/../po/${_cat_lang}/librescrs-pinentry-kde.po")
+        set(_cat_mo "${_cat_locale_root}/locale/${_cat_lang}/LC_MESSAGES/librescrs-pinentry-kde.mo")
+        add_custom_command(
+            OUTPUT "${_cat_mo}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_cat_locale_root}/locale/${_cat_lang}/LC_MESSAGES"
+            COMMAND ${MSGFMT_EXECUTABLE} --check "${_cat_po}" -o "${_cat_mo}"
+            DEPENDS "${_cat_po}"
+            COMMENT "Compiling ${_cat_lang} prompter catalog for PromptCatalogResolutionTest"
+            VERBATIM)
+        list(APPEND _cat_mos "${_cat_mo}")
+    endforeach()
+    add_custom_target(PromptCatalogResolutionTest_catalog DEPENDS ${_cat_mos})
 
     add_executable(PromptCatalogResolutionTest PromptCatalogResolutionTest.cpp)
     add_dependencies(PromptCatalogResolutionTest PromptCatalogResolutionTest_catalog)
@@ -467,8 +576,9 @@ else()
 endif()
 
 # --- Headless environment-driven test prompter ---------------------------
-# Answers org.librescrs.Prompter1 from LIBRESCRS_TEST_PIN/CAN/MRZ instead of a
-# dialog, for end-to-end tests / an automated HW lab. Qt-free (no dialog is
+# Answers ONE org.librescrs.Prompter1 request -- a PIN to use, of role "user",
+# whose pin_id is LIBRESCRS_TEST_PIN_ID -- from LIBRESCRS_TEST_PIN, and cancels
+# every other, for end-to-end tests / an automated HW lab. Qt-free (no dialog is
 # ever shown) — a plain add_executable, unlike the production Qt binary above.
 # Lives ONLY here (prompter/tests/): this file carries no install() rule for
 # either target below, so neither is ever packaged — the packaged prompter
@@ -499,8 +609,8 @@ target_compile_definitions(librescrs-pinentry-test PRIVATE
 target_link_libraries(librescrs-pinentry-test PRIVATE
     SDBusCpp::sdbus-c++)
 
-# End-to-end exercise over a real private bus: the trust gate, per-kind env
-# answers, and the burn-through guard tripped by the wire's retry-context
+# End-to-end exercise over a real private bus: the trust gate, the lock that
+# answers only the expected request, and the burn-through guard tripped by the wire's retry-context
 # `attempt` option. Qt-free (no dialog, no event loop, every call is
 # synchronous) -- a plain add_executable, unlike every Qt-hosting test above.
 add_executable(EnvPrompterServiceTest

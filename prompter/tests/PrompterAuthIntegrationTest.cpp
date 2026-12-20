@@ -327,14 +327,16 @@ TEST_F(PrompterAuthIntegrationTest, UnauthorizedRequestSecretReturnsZeroByteUnau
 // --- ShowNotice behind the same gate -------------------------------------
 
 // A notice is text before the holder: a non-agent caller is refused like a
-// secret request, and the agent itself hears "error" until notices are shown.
+// secret request, before the kind is even looked at, and the agent itself
+// hears "error" for a kind this prompter does not know -- both with no window.
 TEST_F(PrompterAuthIntegrationTest, ShowNoticeIsGatedOnTheCallerLikeEveryOtherMethod)
 {
     ::setenv(kPeerEnv, "/usr/bin/true", 1);
     EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "unauthorized") << "a non-agent caller must be rejected";
+    EXPECT_TRUE(LibreLinux::Prompter::PrompterService::registryForTest().empty()) << "no window for a rogue caller";
     ::setenv(kPeerEnv, selfExe().string().c_str(), 1);
-    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "error");
-    EXPECT_TRUE(LibreLinux::Prompter::PrompterService::registryForTest().empty()) << "no window for a notice";
+    EXPECT_EQ(m_client->ShowNotice("no_such_notice", {}), "error");
+    EXPECT_TRUE(LibreLinux::Prompter::PrompterService::registryForTest().empty()) << "no window for an unknown kind";
 }
 
 // --- Authorized RequestSecret, unrecognized kind --------------------------
@@ -399,7 +401,8 @@ TEST_F(PrompterAuthIntegrationTest, AuthorizedRequestSecretRunsDialogWithCallerA
     std::atomic<bool> returned{false};
     std::thread driver([&] {
         auto result = m_client->RequestSecret(
-            "pin", {{LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{std::string{"nonce:auth"}}}});
+            "pin", {{LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{std::string{"nonce:auth"}}},
+                    {LibreLinux::PrompterWire::kOptPurpose, sdbus::Variant{std::string{"use"}}}});
         status = std::get<0>(result);
         returned.store(true);
     });
@@ -539,6 +542,7 @@ TEST_F(PrompterAuthIntegrationTest, AltKindsIgnoredForNonCanKinds)
     namespace wire = LibreLinux::PrompterWire;
     const std::map<std::string, sdbus::Variant> options{
         {wire::kOptAltKinds, sdbus::Variant{std::vector<std::string>{wire::kKindMrz}}},
+        {wire::kOptPurpose, sdbus::Variant{std::string{wire::purposeToken(wire::PromptPurpose::Use)}}},
     };
 
     // Kind "pin": the option is CAN-scoped, so no affordance and no new status.

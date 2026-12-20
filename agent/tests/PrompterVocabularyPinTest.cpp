@@ -32,3 +32,28 @@ TEST(RequestSecretWire, RequestSecretVocabularyIsPinned)
     EXPECT_STREQ(wire::kOptAltKinds, "alt_kinds");
     EXPECT_STREQ(wire::kOptAltDeadlineMs, "alt_deadline_ms");
 }
+
+// Protocol 3: what a PIN dialog is for and whose secret it takes, and what a
+// notice says. The macOS prompter mirrors these spellings in another tree.
+TEST(RequestSecretWire, PinDialogAndNoticeVocabularyIsPinned)
+{
+    namespace wire = LibreLinux::PrompterWire;
+    EXPECT_EQ(wire::kProtocolVersion, 3U);
+    EXPECT_STREQ(wire::kOptPurpose, "purpose");
+    EXPECT_STREQ(wire::kOptPinKind, "pin_kind");
+    EXPECT_STREQ(wire::kOptPinId, "pin_id");
+    EXPECT_STREQ(wire::kOptPinLabel, "pin_label");
+    EXPECT_STREQ(wire::kOptCardLabel, "card_label");
+    EXPECT_STREQ(wire::kOptKeyLabel, "key_label");
+    EXPECT_STREQ(wire::kOptRetriesLeft, "retries_left");
+    EXPECT_STREQ(wire::kOptRetriesMax, "retries_max");
+    EXPECT_STREQ(wire::kOptTargetPinKind, "target_pin_kind");
+    EXPECT_STREQ(wire::kOptTargetPinLabel, "target_pin_label");
+    EXPECT_STREQ(wire::kOptUsesLeft, "uses_left");
+    EXPECT_STREQ(wire::kOptUnblocksLeft, "unblocks_left");
+    EXPECT_STREQ(wire::kOptNewPinOptional, "new_pin_optional");
+    EXPECT_STREQ(wire::kOptKeyActivation, "key_activation");
+    EXPECT_STREQ(wire::kOptGuidanceKey, "guidance_key");
+    EXPECT_STREQ(wire::kOptGuidanceFallback, "guidance_fallback");
+    EXPECT_STREQ(wire::kOptRecovery, "recovery");
+}

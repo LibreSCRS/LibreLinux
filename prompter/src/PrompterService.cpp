@@ -22,6 +22,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -60,20 +62,34 @@ using PrompterWire::kOptAttempt;
 using PrompterWire::kOptCardLabel;
 using PrompterWire::kOptDeadlineMs;
 using PrompterWire::kOptDescription;
+using PrompterWire::kOptGuidanceFallback;
+using PrompterWire::kOptGuidanceKey;
+using PrompterWire::kOptKeyActivation;
+using PrompterWire::kOptKeyLabel;
 using PrompterWire::kOptLastError;
 using PrompterWire::kOptMaxLength;
 using PrompterWire::kOptMinLength;
 using PrompterWire::kOptNewMaxLength;
 using PrompterWire::kOptNewMinLength;
+using PrompterWire::kOptNewPinOptional;
+using PrompterWire::kOptPinKind;
 using PrompterWire::kOptPinLabel;
 using PrompterWire::kOptPrimaryMaxLength;
 using PrompterWire::kOptPrimaryMinLength;
 using PrompterWire::kOptPromptId;
+using PrompterWire::kOptPurpose;
 using PrompterWire::kOptReaderFull;
 using PrompterWire::kOptReaderInterface;
 using PrompterWire::kOptReaderModel;
+using PrompterWire::kOptRecovery;
 using PrompterWire::kOptRequester;
+using PrompterWire::kOptRetriesLeft;
+using PrompterWire::kOptRetriesMax;
+using PrompterWire::kOptTargetPinKind;
+using PrompterWire::kOptTargetPinLabel;
 using PrompterWire::kOptTitle;
+using PrompterWire::kOptUnblocksLeft;
+using PrompterWire::kOptUsesLeft;
 using PrompterWire::PromptReplyStatus;
 
 // Lift a stringly-typed option, tolerating either a real string variant
@@ -132,6 +148,35 @@ std::uint32_t optionUInt(const std::map<std::string, sdbus::Variant>& opts, cons
     }
 }
 
+// Lift a uint32 option that has no default: absent or mistyped is unknown,
+// and the dialog then shows no count rather than an invented one.
+std::optional<std::uint32_t> optionCount(const std::map<std::string, sdbus::Variant>& opts, const char* key)
+{
+    auto it = opts.find(key);
+    if (it == opts.end()) {
+        return std::nullopt;
+    }
+    try {
+        return it->second.get<std::uint32_t>();
+    } catch (const sdbus::Error&) {
+        return std::nullopt;
+    }
+}
+
+// Lift a boolean option; absent or mistyped is false.
+bool optionBool(const std::map<std::string, sdbus::Variant>& opts, const char* key)
+{
+    auto it = opts.find(key);
+    if (it == opts.end()) {
+        return false;
+    }
+    try {
+        return it->second.get<bool>();
+    } catch (const sdbus::Error&) {
+        return false;
+    }
+}
+
 std::optional<PromptDialog::Kind> parseKind(const std::string& kind)
 {
     if (kind == PrompterWire::kKindPin)
@@ -171,7 +216,36 @@ PromptDialog::Options buildOptions(const std::map<std::string, sdbus::Variant>& 
     out.readerModel = QString::fromStdString(optionString(opts, kOptReaderModel));
     out.readerInterface = QString::fromStdString(optionString(opts, kOptReaderInterface));
     out.readerFull = QString::fromStdString(optionString(opts, kOptReaderFull));
+    // The PIN dialog keys, the same on both forms and, where they apply, on a
+    // notice. Each closed word is parsed once here; one this build does not
+    // know is absent.
+    out.purpose = PrompterWire::purposeFromToken(optionString(opts, kOptPurpose));
+    out.pinKind = QString::fromStdString(optionString(opts, kOptPinKind));
+    out.pinLabel = QString::fromStdString(optionString(opts, kOptPinLabel));
+    out.cardLabel = QString::fromStdString(optionString(opts, kOptCardLabel));
+    out.keyLabel = QString::fromStdString(optionString(opts, kOptKeyLabel));
+    out.retriesLeft = optionCount(opts, kOptRetriesLeft);
+    out.retriesMax = optionCount(opts, kOptRetriesMax);
+    out.targetPinKind = QString::fromStdString(optionString(opts, kOptTargetPinKind));
+    out.targetPinLabel = QString::fromStdString(optionString(opts, kOptTargetPinLabel));
+    out.usesLeft = optionCount(opts, kOptUsesLeft);
+    out.unblocksLeft = optionCount(opts, kOptUnblocksLeft);
+    out.keyActivation = PrompterWire::keyActivationFromToken(optionString(opts, kOptKeyActivation));
     return out;
+}
+
+// A PIN dialog is raised only for a purpose this prompter knows AND that fits
+// the form: a single field cannot take an old and a new PIN. Without one there
+// is nothing to say the dialog is for, so no dialog is shown at all -- the
+// agent never sends such a request, and no other caller gets a bare window.
+bool admitsPinDialog(const PromptDialog::Options& opts, LibreSCRS::Agent::Operations::PromptKind form,
+                     const char* method)
+{
+    if (opts.purpose && PrompterWire::purposeFitsKind(*opts.purpose, form)) {
+        return true;
+    }
+    std::fprintf(stderr, "librescrs-pinentry-kde: %s refused: no purpose this PIN form can show\n", method);
+    return false;
 }
 
 // RequestSecrets options: the shared display keys plus the per-role bounds
@@ -190,8 +264,7 @@ PromptDialog::Options buildMultiOptions(const std::map<std::string, sdbus::Varia
     if (out.newMaxLength < out.newMinLength) {
         out.newMaxLength = out.newMinLength;
     }
-    out.cardLabel = QString::fromStdString(optionString(opts, kOptCardLabel));
-    out.pinLabel = QString::fromStdString(optionString(opts, kOptPinLabel));
+    out.newPinOptional = optionBool(opts, kOptNewPinOptional);
     return out;
 }
 
@@ -310,35 +383,113 @@ void raiseChangePinWindow(const PromptDialog::Options& opts, pid_t ownerPid, con
         return;
     }
 
-    QObject::connect(dlg, &QDialog::finished, dlg, [dlg, h = *handle, result](int code) {
-        if (!registry().take(h)) {
-            return;
-        }
-        if (code != QDialog::Accepted) {
-            answerSecrets(*result, dlg->expired() ? PromptReplyStatus::Timeout : PromptReplyStatus::Cancelled,
-                          makeEmptySealedFd(), makeEmptySealedFd());
+    QObject::connect(
+        dlg, &QDialog::finished, dlg, [dlg, h = *handle, newPinOptional = opts.newPinOptional, result](int code) {
+            if (!registry().take(h)) {
+                return;
+            }
+            if (code != QDialog::Accepted) {
+                answerSecrets(*result, dlg->expired() ? PromptReplyStatus::Timeout : PromptReplyStatus::Cancelled,
+                              makeEmptySealedFd(), makeEmptySealedFd());
+                dlg->deleteLater();
+                return;
+            }
+            const PromptDialog::SecretFdPair pair = dlg->takeSecretFdPair();
+            if (pair.primaryFd < 0 || pair.secondaryFd < 0) {
+                // Partial capture must not leak the half that succeeded.
+                if (pair.primaryFd >= 0) {
+                    ::close(pair.primaryFd);
+                }
+                if (pair.secondaryFd >= 0) {
+                    ::close(pair.secondaryFd);
+                }
+                answerSecrets(*result, PromptReplyStatus::Error, makeEmptySealedFd(), makeEmptySealedFd());
+            } else {
+                // "Keep the PIN" is said by its own word, and only to the request
+                // that allowed it: the dialog reports the choice only when offered.
+                const bool kept = newPinOptional && dlg->keptCurrentPin();
+                answerSecrets(*result, kept ? PromptReplyStatus::OkNoNew : PromptReplyStatus::Ok, pair.primaryFd,
+                              pair.secondaryFd);
+            }
             dlg->deleteLater();
-            return;
-        }
-        const PromptDialog::SecretFdPair pair = dlg->takeSecretFdPair();
-        if (pair.primaryFd < 0 || pair.secondaryFd < 0) {
-            // Partial capture must not leak the half that succeeded.
-            if (pair.primaryFd >= 0) {
-                ::close(pair.primaryFd);
-            }
-            if (pair.secondaryFd >= 0) {
-                ::close(pair.secondaryFd);
-            }
-            answerSecrets(*result, PromptReplyStatus::Error, makeEmptySealedFd(), makeEmptySealedFd());
-        } else {
-            answerSecrets(*result, PromptReplyStatus::Ok, pair.primaryFd, pair.secondaryFd);
-        }
-        dlg->deleteLater();
-    });
+        });
 
     dlg->setEntryDeadline(entryBudget);
     dlg->show();
     dlg->announce();
+}
+
+// A notice answers with a status word alone; the transport's reply handle
+// (or a test's recorder) is behind this.
+using NoticeReply = std::function<void(PromptReplyStatus)>;
+
+void raiseNoticeWindow(const PromptDialog::Options& opts, pid_t ownerPid, const std::string& promptId,
+                       std::chrono::milliseconds entryBudget, const NoticeReply& reply)
+{
+    auto* dlg = new PromptDialog(PromptDialog::Kind::Notice, opts);
+    const auto handle = registry().add(dlg, ownerPid, promptId);
+    if (!handle) {
+        delete dlg;
+        reply(PromptReplyStatus::Error);
+        return;
+    }
+    QObject::connect(dlg, &QDialog::finished, dlg, [dlg, h = *handle, reply](int code) {
+        if (!registry().take(h)) {
+            return;
+        }
+        // The holder closing a notice -- OK, Escape or the close button --
+        // acknowledges it. Only the clock and the agent's dismissal say
+        // otherwise.
+        if (code != QDialog::Accepted && dlg->expired()) {
+            reply(PromptReplyStatus::Timeout);
+        } else if (code != QDialog::Accepted && dlg->dismissed()) {
+            reply(PromptReplyStatus::Cancelled);
+        } else {
+            reply(PromptReplyStatus::Ok);
+        }
+        dlg->deleteLater();
+    });
+    dlg->setEntryDeadline(entryBudget);
+    dlg->show();
+    dlg->announce();
+}
+
+// Past the caller gate: an unknown kind is answered at once with no window;
+// a known one stands as a window that answers when it closes.
+void serveNotice(const std::string& kind, const std::map<std::string, sdbus::Variant>& options, pid_t ownerPid,
+                 const NoticeReply& reply)
+{
+    const auto noticeKind = PrompterWire::noticeKindFromToken(kind);
+    if (!noticeKind) {
+        reply(PromptReplyStatus::Error);
+        return;
+    }
+    PromptDialog::Options opts = buildOptions(options);
+    opts.noticeKind = *noticeKind;
+    // A notice composes its own heading and text, and is for nothing.
+    opts.title.clear();
+    opts.description.clear();
+    opts.purpose.reset();
+    // How a PIN can be recovered belongs to the blocked-PIN notice alone.
+    opts.recovery = *noticeKind == PrompterWire::NoticeKind::PinBlocked
+                        ? QString::fromStdString(optionString(options, kOptRecovery))
+                        : QString{};
+    opts.guidanceKey = QString::fromStdString(optionString(options, kOptGuidanceKey));
+    opts.guidanceFallback = QString::fromStdString(optionString(options, kOptGuidanceFallback));
+    const std::string promptId = optionString(options, kOptPromptId);
+    const std::chrono::milliseconds entryBudget{optionUInt(options, kOptDeadlineMs, 0u)};
+
+    auto* app = QCoreApplication::instance();
+    const auto raise = [opts, ownerPid, promptId, entryBudget, reply] {
+        raiseNoticeWindow(opts, ownerPid, promptId, entryBudget, reply);
+    };
+    if (app == nullptr || QThread::currentThread() == app->thread()) {
+        raise();
+        return;
+    }
+    if (!postToMain(app, raise)) {
+        reply(PromptReplyStatus::Error);
+    }
 }
 
 } // namespace
@@ -385,6 +536,11 @@ void PrompterService::RequestSecret(SecretResult&& result, std::string kind,
         return;
     }
     PromptDialog::Options opts = buildOptions(options);
+    if (*parsedKind == PromptDialog::Kind::Pin &&
+        !admitsPinDialog(opts, LibreSCRS::Agent::Operations::PromptKind::Pin, "RequestSecret")) {
+        answerSecret(*reply, PromptReplyStatus::Error, makeEmptySealedFd());
+        return;
+    }
     // Routing metadata, not chrome: the dialog never sees it. Absent means this
     // caller cannot address its prompts, and a dismissal will find no match.
     const std::string promptId = optionString(options, kOptPromptId);
@@ -447,6 +603,10 @@ void PrompterService::RequestSecrets(SecretsResult&& result, std::string kind,
     }
 
     const PromptDialog::Options opts = buildMultiOptions(options);
+    if (!admitsPinDialog(opts, LibreSCRS::Agent::Operations::PromptKind::ChangePin, "RequestSecrets")) {
+        answerSecrets(*reply, PromptReplyStatus::Error, makeEmptySealedFd(), makeEmptySealedFd());
+        return;
+    }
     const std::string promptId = optionString(options, kOptPromptId);
     const std::chrono::milliseconds entryBudget{optionUInt(options, kOptDeadlineMs, 0u)};
 
@@ -485,9 +645,9 @@ void PrompterService::dismissOnGuiThread(const std::string& promptId, pid_t call
     // The entry is left in place: QDialog::reject() emits finished, and the
     // completion is the one path that takes the entry and answers. Two paths
     // answering one prompt is what the take-first discipline there prevents.
-    // Method-name dispatch via QMetaObject is the load-bearing entry;
-    // PromptDialogRejectTest pins reject() as an addressable slot.
-    QMetaObject::invokeMethod(entry->window, "reject", Qt::QueuedConnection);
+    // Queued on the window itself, so a window gone by then drops the call.
+    // dismiss() records that the agent closed it, then rejects.
+    QMetaObject::invokeMethod(entry->window, &PromptDialog::dismiss, Qt::QueuedConnection);
 }
 
 pid_t PrompterService::authorizeCaller(const char* method)
@@ -523,7 +683,7 @@ void PrompterService::dismissEveryWindowOnGuiThread() noexcept
     // completion is the one path that takes its entry and answers it.
     for (const auto handle : registry().handles()) {
         if (const auto entry = registry().find(handle)) {
-            QMetaObject::invokeMethod(entry->window, "reject", Qt::QueuedConnection);
+            QMetaObject::invokeMethod(entry->window, &PromptDialog::dismiss, Qt::QueuedConnection);
         }
     }
 }
@@ -549,17 +709,25 @@ void PrompterService::resetForTest() noexcept
     dismissEveryWindowOnGuiThread();
 }
 
-void PrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string /*kind*/,
-                                 std::map<std::string, sdbus::Variant> /*options*/)
+void PrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
+                                 std::map<std::string, sdbus::Variant> options)
 {
     // Same binary-identity gate as RequestSecret: only the agent may raise a
     // notice, so a rogue same-user process cannot put text before the holder.
-    if (authorizeCaller("ShowNotice") == 0) {
+    const pid_t ownerPid = authorizeCaller("ShowNotice");
+    if (ownerPid == 0) {
         result.returnResults(std::string{PrompterWire::replyStatusToken(PromptReplyStatus::Unauthorized)});
         return;
     }
-    // No notice window yet: "error", a notice this prompter cannot show.
-    result.returnResults(std::string{PrompterWire::replyStatusToken(PromptReplyStatus::Error)});
+    // Answered later, from the window's completion, like every request here.
+    auto handle = std::make_shared<sdbus::Result<std::string>>(std::move(result));
+    serveNotice(kind, options, ownerPid, [handle](PromptReplyStatus status) {
+        try {
+            handle->returnResults(std::string{PrompterWire::replyStatusToken(status)});
+        } catch (...) {
+            std::fprintf(stderr, "librescrs-pinentry-kde: reply dropped (caller gone)\n");
+        }
+    });
 }
 
 uint32_t PrompterService::ProtocolVersion()
@@ -590,6 +758,15 @@ void PrompterService::Cancel(const std::string& promptId)
 bool PrompterService::isActivePromptOwner(pid_t ownerPid, pid_t callerPid) noexcept
 {
     return ownerPid != 0 && ownerPid == callerPid;
+}
+
+void PrompterService::showNoticeForTest(const std::string& kind, const std::map<std::string, sdbus::Variant>& options,
+                                        std::function<void(std::string)> reply)
+{
+    // This process's own PID, like cancelForTest, so a test can dismiss it.
+    serveNotice(kind, options, ::getpid(), [reply = std::move(reply)](PromptReplyStatus status) {
+        reply(std::string{PrompterWire::replyStatusToken(status)});
+    });
 }
 
 void PrompterService::cancelForTest(const std::string& promptId) noexcept

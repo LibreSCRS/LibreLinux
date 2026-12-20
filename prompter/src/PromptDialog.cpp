@@ -23,6 +23,7 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -41,12 +42,86 @@ using LibreSCRS::Agent::Wire::ReaderInterface;
 // this dialog renders without wrapping it in the common case.
 constexpr int kMinimumDialogWidth = 460;
 
+using PrompterWire::KeyActivation;
+using PrompterWire::NoticeKind;
+using PrompterWire::PromptPurpose;
+
+// A "pin_<digits>" label is the agent-side selector synthesized for records
+// whose card profile carries no label -- a machine identifier, not a name.
+bool isSyntheticSelector(const QString& label)
+{
+    static const QRegularExpression kSyntheticSelector(QStringLiteral("^pin_[0-9]+$"));
+    return kSyntheticSelector.match(label).hasMatch();
+}
+
+// The role of a card secret, said in the holder's language. The agent sends a
+// closed role token, never prose; the card's own label is shown only for a
+// role this prompter cannot name.
+QString roleName(const QString& kind, const QString& label)
+{
+    if (kind == QLatin1String("user")) {
+        return i18nc("@item role of a card PIN", "User PIN");
+    }
+    if (kind == QLatin1String("sign")) {
+        return i18nc("@item role of a card PIN", "Signing PIN");
+    }
+    if (kind == QLatin1String("puk")) {
+        return i18nc("@item role of a card secret", "PUK");
+    }
+    if (kind == QLatin1String("can")) {
+        return i18nc("@item role of a card secret", "CAN");
+    }
+    if (!label.isEmpty() && !isSyntheticSelector(label)) {
+        // %1 is the card's own label for a PIN whose role is not known.
+        return i18nc("@item a card PIN of unknown role, named by the card's label for it", "PIN “%1”", label);
+    }
+    return i18nc("@item generic PIN role name", "PIN");
+}
+
+// The secret the FIRST field takes.
+QString firstFieldRole(const PromptDialog::Options& opts)
+{
+    return roleName(opts.pinKind, opts.pinLabel);
+}
+
+// The PIN the dialog is about: the one being unblocked for an unblock (its
+// first field takes the PUK), the first field's own otherwise.
+QString subjectRole(const PromptDialog::Options& opts)
+{
+    if (opts.purpose == PromptPurpose::Unblock) {
+        return roleName(opts.targetPinKind, opts.targetPinLabel);
+    }
+    return firstFieldRole(opts);
+}
+
+// The label of the change form's first field: what it takes, by purpose.
+QString changeFormFirstLabel(const PromptDialog::Options& opts)
+{
+    if (!opts.purpose) {
+        return {};
+    }
+    switch (*opts.purpose) {
+    case PromptPurpose::ActivatePin:
+        // %1 is the PIN's role, e.g. "Signing PIN".
+        return i18nc("@label:textbox the value a PIN was issued with, before the holder sets their own",
+                     "Issuance value (%1):", subjectRole(opts));
+    case PromptPurpose::Unblock:
+        // %1 is the secret's role, e.g. "User PIN" or "PUK".
+        return i18nc("@label:textbox entry field of the named card secret", "%1:", firstFieldRole(opts));
+    case PromptPurpose::Change:
+    case PromptPurpose::Use:
+    case PromptPurpose::ActivateKey:
+        break;
+    }
+    return {};
+}
+
 InputWidgetBase* widgetFor(PromptDialog::Kind kind, const PromptDialog::Options& opts,
                            const PromptDialog::ChangePinWidgetFactory& factory)
 {
     switch (kind) {
     case PromptDialog::Kind::Pin:
-        return new PinInputWidget(opts.minLength, opts.maxLength);
+        return new PinInputWidget(opts.minLength, opts.maxLength, firstFieldRole(opts));
     case PromptDialog::Kind::Can:
         return new CanInputWidget;
     case PromptDialog::Kind::Mrz:
@@ -56,11 +131,13 @@ InputWidgetBase* widgetFor(PromptDialog::Kind kind, const PromptDialog::Options&
             return factory(opts);
         }
         return new ChangePinInputWidget(opts.primaryMinLength, opts.primaryMaxLength, opts.newMinLength,
-                                        opts.newMaxLength, opts.pinLabel);
+                                        opts.newMaxLength, subjectRole(opts), changeFormFirstLabel(opts),
+                                        opts.newPinOptional);
+    case PromptDialog::Kind::Notice:
+        // A notice asks for nothing.
+        return nullptr;
     }
-    // Defensive default — unreachable in well-typed callers, but the
-    // function must produce a non-null widget on every path.
-    return new PinInputWidget(opts.minLength, opts.maxLength);
+    return nullptr;
 }
 
 // Recognised @c last_error msgKey (mirrors
@@ -114,6 +191,7 @@ QString kindHintText(PromptDialog::Kind kind)
                      "Enter the document details exactly as printed in the machine-readable zone.");
     case PromptDialog::Kind::Pin:
     case PromptDialog::Kind::ChangePin:
+    case PromptDialog::Kind::Notice:
         break;
     }
     return {};
@@ -131,19 +209,161 @@ QString switchButtonText(PromptDialog::Kind current)
                  "Use passport MRZ instead");
 }
 
-QString defaultTitle(PromptDialog::Kind kind)
+// The heading of a PIN dialog: what it is for, and whose PIN. There is no
+// heading without a purpose; a dialog built without one (never by the
+// service, which raises none) is titled with the role alone.
+QString pinTitle(const PromptDialog::Options& opts)
+{
+    const QString subject = subjectRole(opts);
+    if (!opts.purpose) {
+        return subject;
+    }
+    // %1 is the PIN's role, e.g. "User PIN".
+    switch (*opts.purpose) {
+    case PromptPurpose::Use:
+        return i18nc("@title:window enter the PIN of the key the operation uses", "Enter the %1", subject);
+    case PromptPurpose::ActivateKey:
+        return i18nc("@title:window switch the card key on with its PIN", "Key activation: %1", subject);
+    case PromptPurpose::Change:
+        return i18nc("@title:window replace a PIN with a new one", "Change the %1", subject);
+    case PromptPurpose::ActivatePin:
+        return i18nc("@title:window replace the issuance value of a PIN with the holder's own", "Activate the %1",
+                     subject);
+    case PromptPurpose::Unblock:
+        return i18nc("@title:window restore a blocked PIN with the PUK", "Unblock the %1", subject);
+    }
+    return subject;
+}
+
+QString noticeTitle(const PromptDialog::Options& opts)
+{
+    const QString role = firstFieldRole(opts);
+    if (!opts.noticeKind) {
+        return role;
+    }
+    // %1 is the PIN's role, e.g. "User PIN".
+    switch (*opts.noticeKind) {
+    case NoticeKind::PinBlocked:
+        return i18nc("@title:window notice", "%1 is blocked", role);
+    case NoticeKind::PinNeedsChange:
+        return i18nc("@title:window notice", "%1 has to be changed", role);
+    case NoticeKind::PinTransport:
+        return i18nc("@title:window notice", "%1 is not set yet", role);
+    case NoticeKind::KeyNotActive:
+        return i18nc("@title:window notice", "Key not activated");
+    }
+    return role;
+}
+
+QString titleFor(PromptDialog::Kind kind, const PromptDialog::Options& opts)
 {
     switch (kind) {
     case PromptDialog::Kind::Pin:
-        return i18nc("@title:window PIN entry dialog", "Enter PIN");
+    case PromptDialog::Kind::ChangePin:
+        return pinTitle(opts);
     case PromptDialog::Kind::Can:
         return i18nc("@title:window CAN entry dialog", "Enter Card Access Number");
     case PromptDialog::Kind::Mrz:
         return i18nc("@title:window MRZ entry dialog", "Enter Machine-Readable Zone");
-    case PromptDialog::Kind::ChangePin:
-        return i18nc("@title:window PIN change dialog", "Change PIN");
+    case PromptDialog::Kind::Notice:
+        return noticeTitle(opts);
     }
     return i18nc("@title:window generic credential entry", "Enter Credentials");
+}
+
+// What a notice says. One sentence per kind and, for a blocked PIN, per way
+// of recovering it; a way this build does not know is said as unknown.
+QString noticeText(const PromptDialog::Options& opts)
+{
+    if (!opts.noticeKind) {
+        return {};
+    }
+    switch (*opts.noticeKind) {
+    case NoticeKind::PinBlocked:
+        if (opts.recovery == QLatin1String("issuerProcess")) {
+            return i18nc("@info notice: a blocked PIN only the issuer can restore",
+                         "This PIN is blocked. Only the card issuer can restore it.");
+        }
+        if (opts.recovery == QLatin1String("holderViaPuk")) {
+            return i18nc("@info notice: a blocked PIN the holder can unblock with the PUK elsewhere",
+                         "This PIN is blocked. It can be unblocked with the PUK, in an application that is allowed "
+                         "to manage PINs.");
+        }
+        if (opts.recovery == QLatin1String("none")) {
+            return i18nc("@info notice: a blocked PIN nobody can restore",
+                         "This PIN is blocked and cannot be restored. The card has to be replaced.");
+        }
+        return i18nc("@info notice: a blocked PIN whose recovery is not known",
+                     "This PIN is blocked. Contact the card issuer.");
+    case NoticeKind::PinNeedsChange:
+        return i18nc("@info notice",
+                     "This PIN has to be changed before it can be used, and it cannot be changed here.");
+    case NoticeKind::PinTransport:
+        return i18nc("@info notice", "This PIN still has its issuance value and cannot be set here.");
+    case NoticeKind::KeyNotActive:
+        return i18nc("@info notice", "The key on the card is not activated.");
+    }
+    return {};
+}
+
+// The card's guidance: said from this catalog when the key is one this
+// prompter knows, otherwise the card's own English text, never the raw key.
+QString guidanceText(const PromptDialog::Options& opts)
+{
+    if (opts.guidanceKey == QLatin1String("librescrs.pin.blocked.issuer")) {
+        return i18nc("@info card guidance librescrs.pin.blocked.issuer", "Unblocking is done by the issuer.");
+    }
+    if (opts.guidanceKey == QLatin1String("librescrs.pin.keyActivation.issuer")) {
+        return i18nc("@info card guidance librescrs.pin.keyActivation.issuer",
+                     "The signing key is activated by the issuer.");
+    }
+    return opts.guidanceFallback;
+}
+
+// The line naming the secret the window is about.
+QString roleLineText(PromptDialog::Kind kind, const PromptDialog::Options& opts)
+{
+    const QString role = firstFieldRole(opts);
+    if (kind == PromptDialog::Kind::Notice) {
+        // %1 is the secret's role, e.g. "User PIN".
+        return i18nc("@info the card secret a notice is about", "About: %1", role);
+    }
+    if (opts.purpose == PromptPurpose::ActivatePin) {
+        return i18nc("@info the entry field takes the value the PIN was issued with", "Asked for: issuance value (%1)",
+                     role);
+    }
+    return i18nc("@info the card secret the entry field takes", "Asked for: %1", role);
+}
+
+// The last-attempt warning, in the words of the secret the first field takes.
+QString lastAttemptText(const PromptDialog::Options& opts)
+{
+    if (opts.purpose == PromptPurpose::Unblock) {
+        // %1 is the role of the secret that unblocks, e.g. "PUK"; %2 the
+        // role of the PIN it unblocks, e.g. "User PIN".
+        return i18nc("@info:status one attempt of the unblocking secret is left",
+                     "This is the last attempt: a wrong %1 now blocks it too, and it can then no longer unblock: %2.",
+                     firstFieldRole(opts), subjectRole(opts));
+    }
+    if (opts.purpose == PromptPurpose::ActivatePin) {
+        // %1 is the PIN's role, e.g. "Signing PIN".
+        return i18nc("@info:status one attempt of the issuance value is left",
+                     "This is the last attempt: a wrong issuance value now blocks the %1.", subjectRole(opts));
+    }
+    // %1 is the PIN's role, e.g. "User PIN".
+    return i18nc("@info:status one attempt of the PIN is left", "This is the last attempt: a wrong %1 now blocks it.",
+                 firstFieldRole(opts));
+}
+
+QLabel* makeTrustedLabel(const QString& text, const char* objectName, QWidget* parent)
+{
+    auto* label = new QLabel(text, parent);
+    label->setObjectName(QString::fromLatin1(objectName));
+    label->setWordWrap(true);
+    // Agent-owned, but some of it was read from a card: plain text as defence
+    // in depth.
+    label->setTextFormat(Qt::PlainText);
+    return label;
 }
 
 // Render an untrusted, client-supplied value into a label that can NEVER be
@@ -242,7 +462,10 @@ PromptDialog::PromptDialog(Kind kind, const Options& opts, QWidget* parent, Chan
         // subclass); the production branch constructs one directly.
         m_changePinWidget = static_cast<ChangePinInputWidget*>(m_widget);
     }
-    setWindowTitle(opts.title.isEmpty() ? defaultTitle(kind) : opts.title);
+    // A PIN dialog with a purpose, and every notice, says what it is for in
+    // the prompter's own words: a caller's title does not replace that.
+    const bool composedTitle = kind == Kind::Notice || ((kind == Kind::Pin || kind == Kind::ChangePin) && opts.purpose);
+    setWindowTitle(composedTitle || opts.title.isEmpty() ? titleFor(kind, opts) : opts.title);
 
     // One stable base width for every prompt. Without it the dialog is only as
     // wide as whatever text this particular prompt happens to carry -- the
@@ -323,6 +546,27 @@ void PromptDialog::buildLayout(const Options& opts)
                                                     "Documents: %1", opts.artifacts.join(QStringLiteral(", "))),
                                               "artifactsLabel", this);
         layout->addWidget(files);
+    }
+
+    // Prompter chrome: what a notice says, and the card's guidance with it.
+    // The guidance text may be the card's own English, so it renders inert.
+    if (m_kind == Kind::Notice) {
+        layout->addWidget(makeTrustedLabel(noticeText(opts), "noticeLabel", this));
+        if (const QString guidance = guidanceText(opts); !guidance.isEmpty()) {
+            layout->addWidget(makeTrustedLabel(guidance, "guidanceLabel", this));
+        }
+    }
+
+    // Trusted area: the secret this window is about and the key it serves.
+    // Every PIN dialog names its secret; a notice only when it concerns one.
+    const bool pinDialog = m_kind == Kind::Pin || m_kind == Kind::ChangePin;
+    if (pinDialog || (m_kind == Kind::Notice && !opts.pinKind.isEmpty())) {
+        layout->addWidget(makeTrustedLabel(roleLineText(m_kind, opts), "pinRoleLabel", this));
+    }
+    if (!opts.keyLabel.isEmpty()) {
+        // %1 is the card's label for the key, e.g. "Signing key".
+        layout->addWidget(makeTrustedLabel(i18nc("@info the card key the operation uses", "Key: %1", opts.keyLabel),
+                                           "keyLabel", this));
     }
 
     // Trusted area: WHICH READER is asking. Load-bearing rather than chrome --
@@ -438,6 +682,10 @@ void PromptDialog::buildLayout(const Options& opts)
         layout->addWidget(group);
     }
 
+    if (pinDialog) {
+        addPurposeLines(layout, opts);
+    }
+
     // Retry-context inline error: shown ABOVE the input widget, immediately
     // preceding it, ONLY on a genuine re-prompt (opts.attempt > 0 -- the
     // wire's `attempt` option, set by CredentialCache::applyRetryContext).
@@ -452,8 +700,10 @@ void PromptDialog::buildLayout(const Options& opts)
         layout->addWidget(m_retryError);
     }
 
-    m_widget->setParent(this);
-    layout->addWidget(m_widget);
+    if (m_widget != nullptr) {
+        m_widget->setParent(this);
+        layout->addWidget(m_widget);
+    }
 
     // The switch affordance sits between the input widget and the button box:
     // it changes what is being asked for, so it belongs with the entry area,
@@ -480,10 +730,92 @@ void PromptDialog::buildLayout(const Options& opts)
     m_countdownLabel->hide();
     layout->addWidget(m_countdownLabel);
 
-    m_buttons->setStandardButtons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // A notice asks for nothing, so there is nothing to cancel: the holder
+    // confirms it, and the agent or the deadline may still close it.
+    m_buttons->setStandardButtons(m_kind == Kind::Notice ? QDialogButtonBox::Ok
+                                                         : QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(m_buttons);
     connect(m_buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(m_buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+}
+
+void PromptDialog::addPurposeLines(QVBoxLayout* layout, const Options& opts)
+{
+    const QString subject = subjectRole(opts);
+
+    // What an unblock restores and what it costs; a reset that sets no new PIN
+    // says so.
+    if (opts.purpose == PromptPurpose::Unblock) {
+        // %1 is the PIN's role, e.g. "User PIN".
+        layout->addWidget(makeTrustedLabel(i18nc("@info the PIN an unblock restores", "Unblocks: %1", subject),
+                                           "unblockTargetLabel", this));
+        if (opts.usesLeft) {
+            layout->addWidget(
+                // Only an ACCEPTED unblocking secret spends a use -- even when the
+                // reset after it fails. A wrong one spends an attempt, said by
+                // the retries line. %2 is its role, e.g. "PUK".
+                makeTrustedLabel(i18ncp("@info remaining uses of the unblocking secret, and what spends one",
+                                        "The %2 can be used once more; an accepted unblock uses it, even if the "
+                                        "reset then fails.",
+                                        "The %2 can be used %1 more times. Each accepted unblock uses one, even if "
+                                        "the reset then fails.",
+                                        *opts.usesLeft, firstFieldRole(opts)),
+                                 "pukUsesLabel", this));
+        }
+        if (opts.unblocksLeft) {
+            // %2 is the PIN's role, e.g. "User PIN".
+            layout->addWidget(
+                makeTrustedLabel(i18ncp("@info remaining unblocks of the PIN", "The %2 can be unblocked %1 more time.",
+                                        "The %2 can be unblocked %1 more times.", *opts.unblocksLeft, subject),
+                                 "unblocksLeftLabel", this));
+        }
+        if (m_kind == Kind::Pin) {
+            layout->addWidget(
+                makeTrustedLabel(i18nc("@info an unblock that sets no new PIN",
+                                       "The %1 stays the same: unblocking only restores its attempts.", subject),
+                                 "resetOnlyLabel", this));
+        }
+    }
+
+    // Whether activating the PIN also switches the key on. The key is left as
+    // it is otherwise -- which is not a statement that it never can be.
+    if (opts.purpose == PromptPurpose::ActivatePin && opts.keyActivation) {
+        QString text;
+        // %1 is the card's label for the key.
+        if (*opts.keyActivation == KeyActivation::Included) {
+            text = opts.keyLabel.isEmpty() ? i18nc("@info a PIN activation that also activates the key",
+                                                   "This step also activates the key.")
+                                           : i18nc("@info a PIN activation that also activates the key",
+                                                   "This step also activates the key “%1”.", opts.keyLabel);
+        } else {
+            text = opts.keyLabel.isEmpty() ? i18nc("@info a PIN activation that leaves the key as it is",
+                                                   "The key stays inactive after this step.")
+                                           : i18nc("@info a PIN activation that leaves the key as it is",
+                                                   "The key “%1” stays inactive after this step.", opts.keyLabel);
+        }
+        layout->addWidget(makeTrustedLabel(text, "keyActivationLabel", this));
+    }
+
+    // Everything but using the key writes to the card.
+    if (opts.purpose && *opts.purpose != PromptPurpose::Use) {
+        layout->addWidget(makeTrustedLabel(i18nc("@info a PIN change, activation or unblock is stored on the card",
+                                                 "This changes the card permanently."),
+                                           "permanentLabel", this));
+    }
+
+    // The first field's attempts, and the last one said in the same dialog --
+    // no extra confirmation step.
+    if (opts.retriesLeft) {
+        const QString retries =
+            opts.retriesMax ? i18nc("@info attempts left of the secret in the first entry field, of those allowed",
+                                    "Attempts left: %1 of %2", *opts.retriesLeft, *opts.retriesMax)
+                            : i18nc("@info attempts left of the secret in the first entry field", "Attempts left: %1",
+                                    *opts.retriesLeft);
+        layout->addWidget(makeTrustedLabel(retries, "retriesLabel", this));
+        if (*opts.retriesLeft == 1) {
+            layout->addWidget(makeTrustedLabel(lastAttemptText(opts), "lastAttemptLabel", this));
+        }
+    }
 }
 
 void PromptDialog::wireValidity()
@@ -491,6 +823,11 @@ void PromptDialog::wireValidity()
     auto* okButton = m_buttons->button(QDialogButtonBox::Ok);
     if (!okButton)
         return;
+    if (m_widget == nullptr) {
+        // Nothing to fill in: a notice can be confirmed at once.
+        okButton->setEnabled(true);
+        return;
+    }
     okButton->setEnabled(m_widget->isValid());
     // Receiver context is the BUTTON, not the dialog: during ~PromptDialog
     // the button box (an earlier child) is destroyed before the input widget,
@@ -572,6 +909,19 @@ bool PromptDialog::expired() const
     return m_expired;
 }
 
+void PromptDialog::dismiss()
+{
+    // Record BEFORE closing: reject() runs the completion synchronously
+    // through finished(), which reads this to pick the reply word.
+    m_dismissed = true;
+    reject();
+}
+
+bool PromptDialog::dismissed() const
+{
+    return m_dismissed;
+}
+
 void PromptDialog::showEvent(QShowEvent* event)
 {
     QDialog::showEvent(event);
@@ -601,6 +951,11 @@ int PromptDialog::announcementsRequested() const
 bool PromptDialog::mrzChosen() const
 {
     return m_kind == Kind::Mrz;
+}
+
+bool PromptDialog::keptCurrentPin() const
+{
+    return m_keptCurrentPin;
 }
 
 void PromptDialog::clearRetryError()
@@ -651,7 +1006,7 @@ void PromptDialog::swapInputKind()
     // Re-frame everything that spoke about the previous kind. The caller's own
     // title still wins if it supplied one; the numeric entry bounds are simply
     // not carried across — each form applies its own entry rules.
-    setWindowTitle(m_opts.title.isEmpty() ? defaultTitle(next) : m_opts.title);
+    setWindowTitle(m_opts.title.isEmpty() ? titleFor(next, m_opts) : m_opts.title);
     if (m_kindHint != nullptr) {
         m_kindHint->setText(kindHintText(next));
     }
@@ -669,7 +1024,7 @@ int PromptDialog::captureSecretFd()
     // The widget is still alive (this dialog still holds it); the dialog
     // is closed but not yet destroyed at the caller's scope, so the
     // QLineEdit buffer can be safely read.
-    return m_widget->captureSecretFd();
+    return m_widget != nullptr ? m_widget->captureSecretFd() : -1;
 }
 
 void PromptDialog::accept()
@@ -693,6 +1048,8 @@ void PromptDialog::accept()
         // dialog, and no secret read may happen after any hide/disable.
         m_captured.primaryFd = m_changePinWidget->captureSecretFd();
         m_captured.secondaryFd = m_changePinWidget->captureNewSecretFd();
+        // Only a form that offered the choice can report it taken.
+        m_keptCurrentPin = m_opts.newPinOptional && m_changePinWidget->keepChosen();
     }
     QDialog::accept();
 }

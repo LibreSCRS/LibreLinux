@@ -9,8 +9,9 @@
 // a typo on either side was a silent wire mismatch with no compile failure.
 //
 // What every agent host and every prompter speaks alike -- the secret-KIND
-// words, the reply STATUS words and the largest secret a prompter may hand
-// back, and the reader-interface tokens -- is the agent library's, and is only
+// words, the PURPOSE, KEY-ACTIVATION and NOTICE words, the reply STATUS words
+// and the largest secret a prompter may hand back, and the reader-interface
+// tokens -- is the agent library's, and is only
 // named here (LibreSCRS/Agent/backend/PrompterWire.h,
 // LibreSCRS/Agent/wire/ReaderInterface.h), never spelled again.
 //
@@ -21,19 +22,29 @@
 
 #pragma once
 
-#include <LibreSCRS/Agent/backend/PrompterWire.h> // kind words, reply status, kMaxSecretBytes
+#include <LibreSCRS/Agent/backend/PrompterWire.h> // kind, purpose, notice and status words, kMaxSecretBytes
 
 #include <cstdint>
 
 namespace LibreLinux::PrompterWire {
 
 // The agent library's prompter vocabulary under this boundary's name.
+using LibreSCRS::PrompterWire::KeyActivation;
+using LibreSCRS::PrompterWire::keyActivationFromToken;
+using LibreSCRS::PrompterWire::keyActivationToken;
 using LibreSCRS::PrompterWire::kKindCan;
 using LibreSCRS::PrompterWire::kKindChangePin;
 using LibreSCRS::PrompterWire::kKindMrz;
 using LibreSCRS::PrompterWire::kKindPin;
 using LibreSCRS::PrompterWire::kMaxSecretBytes;
+using LibreSCRS::PrompterWire::NoticeKind;
+using LibreSCRS::PrompterWire::noticeKindFromToken;
+using LibreSCRS::PrompterWire::noticeKindToken;
+using LibreSCRS::PrompterWire::PromptPurpose;
 using LibreSCRS::PrompterWire::PromptReplyStatus;
+using LibreSCRS::PrompterWire::purposeFitsKind;
+using LibreSCRS::PrompterWire::purposeFromToken;
+using LibreSCRS::PrompterWire::purposeToken;
 using LibreSCRS::PrompterWire::replyStatusFromToken;
 using LibreSCRS::PrompterWire::replyStatusToken;
 
@@ -50,7 +61,11 @@ using LibreSCRS::PrompterWire::replyStatusToken;
 //   1 -- RequestSecret/RequestSecrets + CancelCurrent()
 //   2 -- Cancel(prompt_id), prompt_id / deadline_ms / reader_* options,
 //        the "timeout" reply word, Reset()
-inline constexpr std::uint32_t kProtocolVersion = 2;
+//   3 -- every PIN dialog says what it is for ("purpose", required) and whose
+//        secret it takes; the change form may leave the new PIN unentered
+//        ("new_pin_optional", the "ok_no_new" reply word); ShowNotice. A
+//        version-2 helper would drop those keys and show a bare heading again.
+inline constexpr std::uint32_t kProtocolVersion = 3;
 
 // The multi-secret kind (kKindChangePin, over RequestSecrets): the confirm
 // entry is validated inside the prompter and NEVER crosses the wire -- the
@@ -148,14 +163,51 @@ inline constexpr const char* kOptPrimaryMinLength = "primary_min_length";
 inline constexpr const char* kOptPrimaryMaxLength = "primary_max_length";
 inline constexpr const char* kOptNewMinLength = "new_min_length";
 inline constexpr const char* kOptNewMaxLength = "new_max_length";
-// Display-only labels: the card the change applies to and the human-readable
-// name of the PIN role being changed (e.g. a signature PIN vs a card PIN).
-inline constexpr const char* kOptCardLabel = "card_label";
-inline constexpr const char* kOptPinLabel = "pin_label";
+// The change form may leave the new PIN unentered (b). Only a request that
+// sends it true may be answered "ok_no_new"; absent means false.
+inline constexpr const char* kOptNewPinOptional = "new_pin_optional";
 
-// The reply status (the first tuple element of RequestSecret/RequestSecrets)
-// is the agent library's PromptReplyStatus, spelled by replyStatusToken().
-// Two words carry a rule of THIS transport:
+// PIN dialog keys, shared by RequestSecret ("pin"), RequestSecrets
+// ("change_pin") and, where they apply, ShowNotice. Each is omitted when it
+// does not apply or is not known; the meaning of each is the contract's
+// (org.librescrs.Prompter1.xml). The value words of purpose and key_activation
+// are the agent library's purposeToken / keyActivationToken.
+//
+// What the dialog is for (s). REQUIRED on "pin" and "change_pin".
+inline constexpr const char* kOptPurpose = "purpose";
+// The secret typed into the FIRST field: its role token (s), its identity on
+// the card (s, opaque), and the card's label for it (s), which a prompter
+// shows only when the role is "unknown".
+inline constexpr const char* kOptPinKind = "pin_kind";
+inline constexpr const char* kOptPinId = "pin_id";
+inline constexpr const char* kOptPinLabel = "pin_label";
+// The holder's name from the certificate of the key the operation uses (s).
+inline constexpr const char* kOptCardLabel = "card_label";
+// The card's label of the key the operation or activation uses (s).
+inline constexpr const char* kOptKeyLabel = "key_label";
+// Attempts of the first field's secret (u); absent when unknown.
+inline constexpr const char* kOptRetriesLeft = "retries_left";
+inline constexpr const char* kOptRetriesMax = "retries_max";
+// Unblock only: the PIN being unblocked (s, s), the PUK's remaining uses (u)
+// and the remaining unblocks of that PIN (u).
+inline constexpr const char* kOptTargetPinKind = "target_pin_kind";
+inline constexpr const char* kOptTargetPinLabel = "target_pin_label";
+inline constexpr const char* kOptUsesLeft = "uses_left";
+inline constexpr const char* kOptUnblocksLeft = "unblocks_left";
+// PIN activation only: whether the same step switches the key on (s).
+inline constexpr const char* kOptKeyActivation = "key_activation";
+
+// Notice keys (ShowNotice). Guidance from the card: a catalog key and its
+// English text, shown when the key has no translation (s, s). How a blocked
+// PIN can be recovered, as a credential-recovery token (s), sent with
+// "pin_blocked" only.
+inline constexpr const char* kOptGuidanceKey = "guidance_key";
+inline constexpr const char* kOptGuidanceFallback = "guidance_fallback";
+inline constexpr const char* kOptRecovery = "recovery";
+
+// The reply status (the first tuple element of RequestSecret/RequestSecrets,
+// and the only one of ShowNotice) is the agent library's PromptReplyStatus,
+// spelled by replyStatusToken(). Three words carry a rule of THIS transport:
 //
 //   * OkMrz ("ok_mrz") is minted INSTEAD of Ok when, and only when, the
 //     request was kind "can", carried kOptAltKinds containing kKindMrz, and
@@ -164,6 +216,12 @@ inline constexpr const char* kOptPinLabel = "pin_label";
 //     same offer the dialog rendered, so "offered" and "minted" cannot diverge;
 //     a caller that never made the offer treats it as it treats any unknown
 //     word -- an error, never a successful CAN.
+//   * OkNoNew ("ok_no_new") answers a "change_pin" request that sent
+//     kOptNewPinOptional true, and only when the holder kept the current PIN:
+//     primary_fd carries the first secret and secondary_fd is zero-length. Any
+//     other caller reads it as an error, and so does every caller when the
+//     secondary fd is not empty. A zero-length secondary fd under "ok" is an
+//     error too: an empty secret is no signal.
 //   * Unauthorized pairs with a zero-byte sealed memfd and answers a caller
 //     that fails the prompter's binary-identity gate, so no dialog shows and no
 //     secret can be harvested. The agent never legitimately receives it.

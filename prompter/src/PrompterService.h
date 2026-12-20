@@ -12,6 +12,7 @@
 #include <sys/types.h> // pid_t
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 
@@ -63,6 +64,12 @@ public:
     // Reset() takes past the authorisation gate.
     static void resetForTest() noexcept;
 
+    // Test seam: serve a notice without a D-Bus round trip, as this process's
+    // own request. Same code path ShowNotice() takes past the authorisation
+    // gate; @p reply receives the status word exactly once.
+    static void showNoticeForTest(const std::string& kind, const std::map<std::string, sdbus::Variant>& options,
+                                  std::function<void(std::string)> reply);
+
     // Test seam: the live-window registry, so a test can assert which windows
     // stand without a display server or a second process.
     [[nodiscard]] static PromptRegistry& registryForTest() noexcept;
@@ -105,9 +112,11 @@ private:
     // would clear nothing. The binary-identity gate still applies.
     void Reset() override;
 
-    // A notice that asks for no secret. This helper shows none yet: every
-    // notice is answered "error", with no window, which the agent reads as a
-    // notice it could not show (the operation's outcome is already settled).
+    // A notice that asks for no secret: a window of its own kind, with the
+    // same deadline, registry, reader rows and client chrome as every other.
+    // Answered "ok" when the holder confirms it, "cancelled" when dismissed,
+    // "timeout" on its deadline, and "error" with no window for a kind this
+    // prompter does not know.
     void ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
                     std::map<std::string, sdbus::Variant> options) override;
 

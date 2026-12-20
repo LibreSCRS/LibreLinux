@@ -18,7 +18,7 @@
 
 namespace LibreLinux::Prompter {
 
-PinInputWidget::PinInputWidget(int minLen, int maxLen, QWidget* parent)
+PinInputWidget::PinInputWidget(int minLen, int maxLen, const QString& role, QWidget* parent)
     : InputWidgetBase(parent), m_edit(new QLineEdit(this))
 {
     m_edit->setEchoMode(QLineEdit::Password);
@@ -27,7 +27,12 @@ PinInputWidget::PinInputWidget(int minLen, int maxLen, QWidget* parent)
     const auto pattern = QStringLiteral("^[0-9]{%1,%2}$").arg(minLen).arg(maxLen);
     m_edit->setValidator(new QRegularExpressionValidator(QRegularExpression(pattern), this));
 
-    auto* label = new QLabel(i18nc("@label:textbox PIN entry field", "PIN:"), this);
+    // The field says which secret it takes; the generic word only when the
+    // dialog could not name one.
+    auto* label = new QLabel(role.isEmpty() ? i18nc("@label:textbox PIN entry field", "PIN:")
+                                            // %1 is the secret's role, e.g. "User PIN" or "PUK".
+                                            : i18nc("@label:textbox entry field of the named card secret", "%1:", role),
+                             this);
     // The addRow(QWidget*, QWidget*) overload does NOT set a buddy, and
     // without one QAccessible reports this field's name as the empty string
     // -- a screen-reader user meets an unlabelled password box.

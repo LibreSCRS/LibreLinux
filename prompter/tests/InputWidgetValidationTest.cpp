@@ -21,6 +21,8 @@
 
 #include <QAbstractSpinBox>
 #include <QAccessible>
+#include <QCheckBox>
+#include <QLabel>
 #include <QApplication>
 #include <QDate>
 #include <QDateEdit>
@@ -30,6 +32,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstring>
 #include <string>
@@ -447,6 +450,93 @@ TEST(AccessibleNameIsSetOnEveryInputField, ChangePinFieldsHavePairwiseDistinctNa
     }
     EXPECT_EQ(names.size(), QSet<QString>(names.begin(), names.end()).size())
         << "all three names must be pairwise distinct: " << qPrintable(names.join(u", "));
+}
+
+// ----- the role of each field and the keep choice ------------------------------
+
+namespace {
+
+off_t sizeOf(int fd)
+{
+    struct ::stat st{};
+    return ::fstat(fd, &st) == 0 ? st.st_size : -1;
+}
+
+QLineEdit* changeField(QWidget& w, const char* name)
+{
+    return w.findChild<QLineEdit*>(QString::fromLatin1(name));
+}
+
+} // namespace
+
+TEST(PinInputWidget, FieldIsNamedByTheRoleOfItsSecret)
+{
+    LibreLinux::Prompter::PinInputWidget puk(4, 8, QStringLiteral("PUK"));
+    auto* label = puk.findChild<QLabel*>();
+    ASSERT_NE(label, nullptr);
+    EXPECT_EQ(label->text(), QStringLiteral("PUK:"));
+
+    LibreLinux::Prompter::PinInputWidget generic(4, 8);
+    ASSERT_NE(generic.findChild<QLabel*>(), nullptr);
+    EXPECT_EQ(generic.findChild<QLabel*>()->text(), QStringLiteral("PIN:"));
+}
+
+TEST(ChangePinInputWidget, FirstFieldCarriesTheLabelItIsGiven)
+{
+    LibreLinux::Prompter::ChangePinInputWidget w(4, 8, 4, 8, QStringLiteral("User PIN"), QStringLiteral("PUK:"));
+    auto* first = changeField(w, "currentPinEdit");
+    ASSERT_NE(first, nullptr);
+    bool found = false;
+    for (auto* label : w.findChildren<QLabel*>()) {
+        if (label->buddy() == first) {
+            EXPECT_EQ(label->text(), QStringLiteral("PUK:"));
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found) << "the first field must be labelled with the secret it takes";
+}
+
+TEST(ChangePinInputWidget, KeepChoiceValidatesOnTheFirstFieldAlone)
+{
+    LibreLinux::Prompter::ChangePinInputWidget w(4, 8, 4, 8, QStringLiteral("User PIN"), QStringLiteral("PUK:"), true);
+    auto* keep = w.findChild<QCheckBox*>(QStringLiteral("keepPinCheck"));
+    ASSERT_NE(keep, nullptr);
+    changeField(w, "currentPinEdit")->setText(QStringLiteral("10293847"));
+    EXPECT_FALSE(w.isValid()) << "a new PIN is asked for until the holder chooses to keep the existing one";
+    EXPECT_FALSE(w.keepChosen());
+    keep->setChecked(true);
+    EXPECT_TRUE(w.keepChosen());
+    EXPECT_TRUE(w.isValid());
+    EXPECT_TRUE(w.confirmMatchesNew()) << "nothing to confirm when no new PIN is set";
+    EXPECT_FALSE(changeField(w, "newPinEdit")->isEnabled());
+    EXPECT_FALSE(changeField(w, "confirmPinEdit")->isEnabled());
+
+    const int fd = w.captureNewSecretFd();
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(sizeOf(fd), 0) << "a kept PIN hands back an empty sealed secret";
+    ::close(fd);
+
+    keep->setChecked(false);
+    EXPECT_FALSE(w.isValid()) << "taking the choice back asks for the new PIN again";
+    EXPECT_TRUE(changeField(w, "newPinEdit")->isEnabled());
+}
+
+TEST(ChangePinInputWidget, NoKeepChoiceUnlessOffered)
+{
+    LibreLinux::Prompter::ChangePinInputWidget w(4, 8, 4, 8, QStringLiteral("User PIN"));
+    EXPECT_EQ(w.findChild<QCheckBox*>(QStringLiteral("keepPinCheck")), nullptr);
+    EXPECT_FALSE(w.keepChosen());
+}
+
+TEST(ChangePinInputWidget, NewPinIsNeverEmptyEvenWithAZeroLowerBound)
+{
+    // An empty new PIN is no signal: only the explicit keep choice may leave it out.
+    LibreLinux::Prompter::ChangePinInputWidget w(4, 8, 0, 8, QStringLiteral("User PIN"));
+    changeField(w, "currentPinEdit")->setText(QStringLiteral("1234"));
+    EXPECT_FALSE(w.isValid());
+    changeField(w, "newPinEdit")->setText(QStringLiteral("5678"));
+    changeField(w, "confirmPinEdit")->setText(QStringLiteral("5678"));
+    EXPECT_TRUE(w.isValid());
 }
 
 // ----- main -----------------------------------------------------------------

@@ -5,9 +5,9 @@
 // (librescrs-pinentry-test): claims org.librescrs.Prompter1 on whatever bus
 // DBUS_SESSION_BUS_ADDRESS points at (a private dbus-run-session bus for an
 // automated end-to-end test, or a real session bus for a manual lab run) and
-// answers RequestSecret from LIBRESCRS_TEST_PIN / LIBRESCRS_TEST_CAN /
-// LIBRESCRS_TEST_MRZ instead of raising a dialog. See EnvPrompterService.h
-// for the caller-authorisation and burn-through-guard discipline.
+// answers the one expected PIN request from LIBRESCRS_TEST_PIN instead of
+// raising a dialog, cancelling every other. See EnvPrompterService.h for the
+// lock, the caller-authorisation and the burn-through-guard discipline.
 //
 // NEVER installed: this target lives in prompter/tests/ (no install() rule
 // reaches it anywhere in this tree) — the packaged prompter selection is

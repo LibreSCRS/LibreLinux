@@ -433,6 +433,91 @@ TEST_F(PrompterIntegrationTest, OptionsAreForwardedToPrompter)
         << "empty PromptOptions::description must be omitted from the wire dict";
 }
 
+// The single field says what it is for and whose secret it takes, as the
+// change form does: the card, the key and the attempts are not RequestSecrets'
+// alone.
+TEST_F(PrompterIntegrationTest, RequestSecretCarriesCardKeyAndRetries)
+{
+    m_mock->setBehavior(MockBehavior{.status = std::string{wire::replyStatusToken(wire::PromptReplyStatus::Ok)},
+                                     .secretBytes = "1234"});
+
+    PromptOptions opts;
+    opts.purpose = wire::PromptPurpose::Use;
+    opts.pinKind = "sign";
+    opts.pinId = "pin:02";
+    opts.pinLabel = "Signature PIN";
+    opts.cardLabel = "Holder Name";
+    opts.keyLabel = "Signing key";
+    opts.retriesLeft = 2U;
+    opts.retriesMax = 3U;
+    ASSERT_EQ(m_client->requestPin(opts).status, PromptStatus::Ok);
+
+    const auto o = m_mock->captured().options;
+    ASSERT_TRUE(o.contains(wire::kOptPurpose));
+    EXPECT_EQ(o.at(wire::kOptPurpose).get<std::string>(), wire::purposeToken(wire::PromptPurpose::Use));
+    ASSERT_TRUE(o.contains(wire::kOptPinKind));
+    EXPECT_EQ(o.at(wire::kOptPinKind).get<std::string>(), "sign");
+    ASSERT_TRUE(o.contains(wire::kOptPinId));
+    EXPECT_EQ(o.at(wire::kOptPinId).get<std::string>(), "pin:02");
+    ASSERT_TRUE(o.contains(wire::kOptPinLabel));
+    EXPECT_EQ(o.at(wire::kOptPinLabel).get<std::string>(), "Signature PIN");
+    ASSERT_TRUE(o.contains(wire::kOptCardLabel));
+    EXPECT_EQ(o.at(wire::kOptCardLabel).get<std::string>(), "Holder Name");
+    ASSERT_TRUE(o.contains(wire::kOptKeyLabel));
+    EXPECT_EQ(o.at(wire::kOptKeyLabel).get<std::string>(), "Signing key");
+    ASSERT_TRUE(o.contains(wire::kOptRetriesLeft));
+    EXPECT_EQ(o.at(wire::kOptRetriesLeft).get<std::uint32_t>(), 2U);
+    ASSERT_TRUE(o.contains(wire::kOptRetriesMax));
+    EXPECT_EQ(o.at(wire::kOptRetriesMax).get<std::uint32_t>(), 3U);
+    // Change-form keys never ride the single field.
+    for (const char* key : {wire::kOptNewPinOptional, wire::kOptPrimaryMinLength, wire::kOptNewMinLength}) {
+        EXPECT_FALSE(o.contains(key)) << key;
+    }
+
+    // The PUK alone (an unblock that keeps the PIN) names the PIN it unblocks
+    // and what the unblock costs.
+    PromptOptions unblock;
+    unblock.purpose = wire::PromptPurpose::Unblock;
+    unblock.pinKind = "puk";
+    unblock.targetPinKind = "user";
+    unblock.targetPinLabel = "User PIN";
+    unblock.usesLeft = 9U;
+    unblock.unblocksLeft = 4U;
+    ASSERT_EQ(m_client->requestPin(unblock).status, PromptStatus::Ok);
+
+    const auto u = m_mock->captured().options;
+    ASSERT_TRUE(u.contains(wire::kOptPurpose));
+    EXPECT_EQ(u.at(wire::kOptPurpose).get<std::string>(), wire::purposeToken(wire::PromptPurpose::Unblock));
+    ASSERT_TRUE(u.contains(wire::kOptTargetPinKind));
+    EXPECT_EQ(u.at(wire::kOptTargetPinKind).get<std::string>(), "user");
+    ASSERT_TRUE(u.contains(wire::kOptTargetPinLabel));
+    EXPECT_EQ(u.at(wire::kOptTargetPinLabel).get<std::string>(), "User PIN");
+    ASSERT_TRUE(u.contains(wire::kOptUsesLeft));
+    EXPECT_EQ(u.at(wire::kOptUsesLeft).get<std::uint32_t>(), 9U);
+    ASSERT_TRUE(u.contains(wire::kOptUnblocksLeft));
+    EXPECT_EQ(u.at(wire::kOptUnblocksLeft).get<std::uint32_t>(), 4U);
+    // Unknown attempts are absent, never sent as zero.
+    EXPECT_FALSE(u.contains(wire::kOptRetriesLeft));
+    EXPECT_FALSE(u.contains(wire::kOptRetriesMax));
+    EXPECT_FALSE(u.contains(wire::kOptKeyLabel));
+}
+
+// An unset purpose is absent: the agent library refuses to raise such a
+// dialog, and the transport does not invent a word for it.
+TEST_F(PrompterIntegrationTest, AnUnsetPurposeIsNotSent)
+{
+    m_mock->setBehavior(MockBehavior{.status = std::string{wire::replyStatusToken(wire::PromptReplyStatus::Ok)},
+                                     .secretBytes = "123456"});
+
+    static_cast<void>(m_client->requestCan(PromptOptions{}));
+
+    const auto o = m_mock->captured().options;
+    for (const char* key : {wire::kOptPurpose, wire::kOptPinKind, wire::kOptPinId, wire::kOptKeyLabel,
+                            wire::kOptCardLabel, wire::kOptRetriesLeft, wire::kOptKeyActivation}) {
+        EXPECT_FALSE(o.contains(key)) << key;
+    }
+}
+
 // Consent-honesty wiring: a populated PromptOptions::artifacts (the
 // BatchSignFlow consent's untrusted per-document display-name list) must
 // marshal as the `artifacts` (as) option key, distinct from — and never

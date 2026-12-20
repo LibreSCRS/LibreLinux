@@ -2,17 +2,22 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
 
+#include "PrompterWire.h" // purpose, key-activation and notice words
+
 #include <QDialog>
 #include <QString>
 #include <QStringList>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
+#include <optional>
 
 class QDialogButtonBox;
 class QLabel;
 class QTimer;
 class QPushButton;
+class QVBoxLayout;
 
 namespace LibreLinux::Prompter {
 
@@ -39,12 +44,13 @@ class InputWidgetBase;
 /// can stand at once, and a window that took focus would collect the rest of a
 /// secret the holder was typing into ANOTHER card's field.
 ///
-/// External cancellation contract: PrompterService's dismissal dispatches
-/// QMetaObject::invokeMethod(dlg, "reject", Qt::QueuedConnection) from the
-/// D-Bus worker thread. The inherited @c QDialog::reject is a public slot
-/// reachable through Qt's meta-object system; PromptDialogRejectTest pins
-/// this so a future subclass override that hides the slot is caught at
-/// build time.
+/// External cancellation contract: PrompterService's dismissal (Cancel,
+/// Reset) queues @ref dismiss on the window with Qt::QueuedConnection, so the
+/// call runs on the Qt main thread and is dropped if the window is gone by
+/// then. dismiss() records the dismissal and calls the inherited
+/// @c QDialog::reject. PromptDialogRejectTest pins that path: a queued
+/// dismiss closes the window as Rejected and reports dismissed(), and a plain
+/// reject (the holder) does not.
 class PromptDialog : public QDialog
 {
     Q_OBJECT
@@ -113,11 +119,49 @@ public:
         int primaryMaxLength = 8;
         int newMinLength = 4;
         int newMaxLength = 8;
-        QString cardLabel;
         QString pinLabel;
+
+        // The holder's name from the certificate of the key the operation
+        // uses. Agent-owned, rendered as plain text on every kind.
+        QString cardLabel;
+
+        // PIN dialogs (Kind::Pin, Kind::ChangePin). What the dialog is for:
+        // the service raises no PIN dialog without one, so it is empty here
+        // only for a dialog built directly (tests).
+        std::optional<PrompterWire::PromptPurpose> purpose;
+        // The secret typed into the FIRST field: its role token ("user",
+        // "sign", "puk", "can", "unknown") -- pinLabel above is shown only
+        // when the role is unknown. Also carried by a notice.
+        QString pinKind;
+        // The card's label of the key the operation or activation uses.
+        QString keyLabel;
+        // Attempts left / allowed for the first field's secret.
+        std::optional<std::uint32_t> retriesLeft;
+        std::optional<std::uint32_t> retriesMax;
+        // Unblock only: the PIN being unblocked, and what the unblock costs.
+        QString targetPinKind;
+        QString targetPinLabel;
+        std::optional<std::uint32_t> usesLeft;
+        std::optional<std::uint32_t> unblocksLeft;
+        // Kind::ChangePin only: the new PIN may stay unentered, and the form
+        // then offers an explicit choice to keep the existing one.
+        bool newPinOptional = false;
+        // PIN activation only: whether the same step switches the key on.
+        std::optional<PrompterWire::KeyActivation> keyActivation;
+
+        // Kind::Notice only. What it says, how a blocked PIN can be recovered
+        // (a credential-recovery token, with PinBlocked only), and the card's
+        // guidance as a catalog key plus its English fallback.
+        std::optional<PrompterWire::NoticeKind> noticeKind;
+        QString recovery;
+        QString guidanceKey;
+        QString guidanceFallback;
     };
 
-    enum class Kind { Pin, Can, Mrz, ChangePin };
+    /// Notice is the window that asks for nothing: no entry field, one
+    /// confirming button, and the same deadline, registry, reader rows and
+    /// client chrome as every other window.
+    enum class Kind { Pin, Can, Mrz, ChangePin, Notice };
 
     /// Exactly TWO captured secrets — current (primary) + new (secondary).
     /// The confirm entry is validation-only and never leaves the dialog;
@@ -207,6 +251,15 @@ public:
     /// answered or dismissed.
     [[nodiscard]] bool expired() const;
 
+    /// Close the window on the agent's behalf (Cancel / Reset): recorded, then
+    /// rejected. A notice tells this apart from the holder closing it -- the
+    /// holder closing a notice acknowledges it; only a dismissal is
+    /// "cancelled". A secret window answers "cancelled" either way.
+    void dismiss();
+
+    /// True once @ref dismiss closed this window.
+    [[nodiscard]] bool dismissed() const;
+
     /// Ask for the window's share of attention WITHOUT taking focus: a
     /// taskbar/notification hint, never an activation. A window that opened
     /// behind others would otherwise run its whole entry deadline in silence
@@ -225,8 +278,17 @@ public:
     /// prompt that never offered a switch cannot report a switched outcome.
     [[nodiscard]] bool mrzChosen() const;
 
+    /// True when a change form that allowed it was accepted with the explicit
+    /// "keep the existing PIN" choice: the second secret is then empty by
+    /// choice. Never true for a form that did not offer the choice.
+    [[nodiscard]] bool keptCurrentPin() const;
+
 private:
     void buildLayout(const Options& opts);
+    /// The lines a PIN dialog owes the holder about its purpose: what an
+    /// unblock restores and costs, whether an activation switches the key on,
+    /// that a change is permanent, the attempts left and the last one.
+    void addPurposeLines(QVBoxLayout* layout, const Options& opts);
     void wireValidity();
 
     /// Toggle the active input widget between the CAN and MRZ forms IN PLACE
@@ -254,6 +316,7 @@ private:
     QLabel* m_retryError = nullptr;        // null unless Options::attempt > 0
     QLabel* m_readerFullLabel = nullptr;   // null unless Options::readerFull is set
     SecretFdPair m_captured;
+    bool m_keptCurrentPin = false;
     int m_announcements = 0;
 
     // The window's own entry clock. m_deadlineTimer fires once and closes the
@@ -269,6 +332,7 @@ private:
     std::chrono::milliseconds m_altEntryBudget{0};
     std::chrono::steady_clock::time_point m_shownAt{};
     bool m_expired = false;
+    bool m_dismissed = false;
 };
 
 } // namespace LibreLinux::Prompter

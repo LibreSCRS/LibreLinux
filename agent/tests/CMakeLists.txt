@@ -533,6 +533,22 @@ libreagent_gtest_discover_tests(PrompterClientPinChangeTest
     ENVIRONMENT "${LIBREAGENT_PRIVATE_BUS_ENV}"
     PROPERTIES TIMEOUT 120)
 
+# PrompterClient notices end-to-end: showNotice against an in-process mock
+# Prompter1 adaptor on a private session bus. Pins the notice's kind and keys
+# and that every reply word maps onto a status and nothing more.
+add_executable(PrompterClientNoticeTest
+    PrompterClientNoticeTest.cpp
+    ${_test_prompter_adaptor})
+target_include_directories(PrompterClientNoticeTest PRIVATE ${LL_DBUS_GEN_DIR})
+target_link_libraries(PrompterClientNoticeTest PRIVATE
+    LibreLinuxAgentCore
+    GTest::gtest
+    GTest::gtest_main)
+libreagent_private_session_bus(PrompterClientNoticeTest)
+libreagent_gtest_discover_tests(PrompterClientNoticeTest
+    ENVIRONMENT "${LIBREAGENT_PRIVATE_BUS_ENV}"
+    PROPERTIES TIMEOUT 120)
+
 # Human-paced prompt budget: the mock prompter replies only AFTER the D-Bus
 # default method timeout has elapsed; the client must still receive the
 # answer (interactive requests carry an explicit generous budget). A slow

@@ -748,7 +748,8 @@ TEST_F(PrompterMultiFieldBusTest, CancelledChangePinReturnsCancelledWithBothZero
     std::thread driver([&] {
         reply = m_client->RequestSecrets(
             LibreLinux::PrompterWire::kKindChangePin,
-            {{LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{std::string{"nonce:change"}}}});
+            {{LibreLinux::PrompterWire::kOptPromptId, sdbus::Variant{std::string{"nonce:change"}}},
+             {LibreLinux::PrompterWire::kOptPurpose, sdbus::Variant{std::string{"change"}}}});
         returned.store(true);
     });
     std::thread watcher([&] {
@@ -823,6 +824,7 @@ TEST_F(PrompterMultiFieldBusTest, AcceptedChangePinReturnsCurrentAndNewSecrets)
         {wire::kOptNewMinLength, sdbus::Variant{std::uint32_t{6}}},
         {wire::kOptNewMaxLength, sdbus::Variant{std::uint32_t{12}}},
         {wire::kOptPinLabel, sdbus::Variant{std::string{"Signature PIN"}}},
+        {wire::kOptPurpose, sdbus::Variant{std::string{wire::purposeToken(wire::PromptPurpose::Change)}}},
     };
 
     auto reply = driveRequestSecrets(wire::kKindChangePin, options, &fillAndAccept);

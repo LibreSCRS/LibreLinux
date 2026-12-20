@@ -83,15 +83,18 @@ public:
     Prompter1Client& operator=(const Prompter1Client&) = delete;
 };
 
+// A PIN dialog is raised only for a purpose; CAN and MRZ requests ignore it.
 std::map<std::string, sdbus::Variant> optionsWithId(const char* promptId)
 {
-    return {{wire::kOptPromptId, sdbus::Variant{std::string{promptId}}}};
+    return {{wire::kOptPromptId, sdbus::Variant{std::string{promptId}}},
+            {wire::kOptPurpose, sdbus::Variant{std::string{wire::purposeToken(wire::PromptPurpose::Use)}}}};
 }
 
 std::map<std::string, sdbus::Variant> optionsWithDeadline(const char* promptId, std::uint32_t deadlineMs)
 {
-    return {{wire::kOptPromptId, sdbus::Variant{std::string{promptId}}},
-            {wire::kOptDeadlineMs, sdbus::Variant{deadlineMs}}};
+    auto options = optionsWithId(promptId);
+    options.emplace(wire::kOptDeadlineMs, sdbus::Variant{deadlineMs});
+    return options;
 }
 
 // Pump the Qt event loop on THIS thread until @p pred holds or @p budget
