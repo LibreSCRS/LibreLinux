@@ -105,6 +105,12 @@ private:
     // would clear nothing. The binary-identity gate still applies.
     void Reset() override;
 
+    // A notice that asks for no secret. This helper shows none yet: every
+    // notice is answered "error", with no window, which the agent reads as a
+    // notice it could not show (the operation's outcome is already settled).
+    void ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
+                    std::map<std::string, sdbus::Variant> options) override;
+
     uint32_t ProtocolVersion() override;
 
     static void dismissOnGuiThread(const std::string& promptId, pid_t callerPid) noexcept;

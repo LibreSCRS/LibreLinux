@@ -48,8 +48,7 @@ public:
 class UnusedCertReader final : public Operations::CertificateReader
 {
 public:
-    Operations::CertReadOutcome read(LibreSCRS::SmartCard::CardSession&, const Operations::CandidateList&,
-                                     LibreSCRS::CancelToken) override
+    Operations::CertReadOutcome read(const Operations::CardView&) override
     {
         return {};
     }
@@ -68,7 +67,7 @@ class UnusedSigner final : public Operations::Signer
 {
 public:
     Operations::SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
-                                 const Operations::SignParams&, const Operations::CandidateList&,
+                                 const Operations::SignParams&, const Operations::ResolvedKey&,
                                  LibreSCRS::Auth::CredentialProvider, LibreSCRS::CancelToken) override
     {
         return {};
@@ -78,25 +77,32 @@ public:
 class UnusedCredentialManager final : public Operations::CredentialManager
 {
 public:
-    Operations::CredentialListing list(LibreSCRS::SmartCard::CardSession&, const Operations::CandidateList&) override
+    Operations::CredentialListing list(const Operations::CardView&) override
     {
         return {};
     }
-    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const Operations::CandidateList&,
-                                           std::string_view, const LibreSCRS::Secure::String&,
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
+                                           const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
                                            const LibreSCRS::Secure::String&) override
     {
         return {};
     }
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
+                                            const LibreSCRS::Plugin::PinId&, const LibreSCRS::Plugin::PinId&,
+                                            const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
+    {
+        return {};
+    }
     LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
-                                                      const Operations::CandidateList&, std::string_view,
-                                                      const LibreSCRS::Secure::String&,
+                                                      const LibreSCRS::Plugin::CardPlugin&,
+                                                      const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
                                                       const LibreSCRS::Secure::String&) override
     {
         return {};
     }
     LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
-                                                    const Operations::CandidateList&,
+                                                    const LibreSCRS::Plugin::CardPlugin&,
+                                                    const LibreSCRS::Plugin::KeyId&,
                                                     const LibreSCRS::Secure::String&) override
     {
         return {};

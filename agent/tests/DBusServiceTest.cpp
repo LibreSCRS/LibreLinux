@@ -28,7 +28,6 @@
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
-#include <LibreSCRS/Agent/value/CertSnapshot.h>
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
@@ -37,6 +36,7 @@
 #include <unistd.h> // ::pread (reading GetAppearanceFont's returned fd)
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -54,6 +54,12 @@ using namespace LibreSCRS::Agent;
 using ManagedObjects = std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>>;
 
 namespace {
+
+// A key identity of the right length; no card holds it.
+std::vector<std::uint8_t> keyIdentity()
+{
+    return std::vector<std::uint8_t>(32, 0xA5);
+}
 
 // Minimal CardPlugin stub that only declares capabilities + an id (mirrors the
 // per-file stubs used elsewhere in the agent test suite).
@@ -607,7 +613,7 @@ TEST(DBusService, Pkcs11SignRawRefusesAnUnknownMechanismBeforeTheBroker)
             std::vector<std::uint8_t> signature;
             proxy.callMethod("SignRaw")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-                .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"}, std::string{mech},
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, keyIdentity(), std::string{mech},
                                std::vector<std::uint8_t>{})
                 .storeResultsTo(signature);
         };
@@ -628,7 +634,7 @@ TEST(DBusService, Pkcs11DecryptRefusesAnUnknownMechanismBeforeTheBroker)
             std::vector<std::uint8_t> plaintext;
             proxy.callMethod("Decrypt")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-                .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"}, std::string{mech},
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, keyIdentity(), std::string{mech},
                                std::vector<std::uint8_t>{})
                 .storeResultsTo(plaintext);
         };
@@ -653,7 +659,7 @@ TEST(DBusService, Pkcs11DeriveReachesTheBrokerWithTheNullKdf)
         point[0] = 0x04;
         proxy.callMethod("Derive")
             .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"}, point)
+            .withArguments(sdbus::ObjectPath{kCardlessReader}, keyIdentity(), point)
             .storeResultsTo(z);
     };
     EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.Derive", "dbus-derive", derive),
@@ -671,7 +677,7 @@ TEST(DBusService, Pkcs11EcPublicKeyReachesTheBroker)
         std::vector<std::uint8_t> y;
         proxy.callMethod("EcPublicKey")
             .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"})
+            .withArguments(sdbus::ObjectPath{kCardlessReader}, keyIdentity())
             .storeResultsTo(crv, x, y);
     };
     EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.EcPublicKey", "dbus-ec-public-key", ecPublicKey),
@@ -707,7 +713,7 @@ TEST(DBusService, Pkcs11SignRawTakesTheRsaPssTokens)
             std::vector<std::uint8_t> signature;
             proxy.callMethod("SignRaw")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-                .withArguments(sdbus::ObjectPath{kCardlessReader}, std::string{"deadbeef"}, std::string{mech},
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, keyIdentity(), std::string{mech},
                                std::vector<std::uint8_t>(32, 0x5A))
                 .storeResultsTo(signature);
         };
@@ -722,104 +728,94 @@ TEST(DBusService, Pkcs11SignRawTakesTheRsaPssTokens)
               "org.librescrs.Agent.Error.InvalidRequest");
 }
 
-// PssCertificates on a reader with no card: the broker's UnknownCard, by name.
-TEST(DBusService, Pkcs11PssCertificatesOfAReaderWithNoCardIsUnknownCard)
+// The key methods name the key by identity, 32 bytes. Any other length is
+// InvalidRequest, answered before the card is looked for: the same call with a
+// 32-byte identity on the same card-less reader gets as far as UnknownCard.
+TEST(DBusService, Pkcs11KeyIdentityOfTheWrongLengthIsInvalidRequest)
 {
-    const auto pssCertificates = [](sdbus::IProxy& proxy) {
-        std::vector<std::string> certIds;
-        proxy.callMethod("PssCertificates")
-            .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-            .withArguments(sdbus::ObjectPath{kCardlessReader})
-            .storeResultsTo(certIds);
+    const auto signWithKey = [](std::vector<std::uint8_t> key) {
+        return [key](sdbus::IProxy& proxy) {
+            std::vector<std::uint8_t> signature;
+            proxy.callMethod("SignRaw")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, key, std::string{"rsa-pkcs"},
+                               std::vector<std::uint8_t>{})
+                .storeResultsTo(signature);
+        };
     };
-    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.PssNoCard", "dbus-pss-no-card", pssCertificates),
-              "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.KeyShort", "dbus-key-short",
+                              signWithKey(std::vector<std::uint8_t>(31, 0xA5))),
+              "org.librescrs.Agent.Error.InvalidRequest");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.KeyLong", "dbus-key-long",
+                              signWithKey(std::vector<std::uint8_t>(33, 0xA5))),
+              "org.librescrs.Agent.Error.InvalidRequest");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.KeyExact", "dbus-key-exact", signWithKey(keyIdentity())),
+              "org.librescrs.Agent.Error.UnknownCard")
+        << "a 32-byte identity must get past the length check to the card lookup";
 }
 
-// PssCertificates answers from the agent's record of the card's last completed
-// read, and only from it. With no record the agent does not know, which is
-// CommunicationError -- not KeyNotFound, and not an empty answer. With one, the
-// answer is the certIds whose key signs RSA-PSS; an empty answer is a record
-// that holds no such key. The caller never logged in: there is no lease to ask
-// for.
-TEST(DBusService, Pkcs11PssCertificatesAnswersFromTheRecordOfTheLastRead)
+// The same length check on every other method that names a key: PublicKey,
+// EcPublicKey and Derive refuse 31 and 33 bytes as InvalidRequest, and take 32.
+TEST(DBusService, Pkcs11EveryKeyMethodRefusesAKeyIdentityOfTheWrongLength)
 {
-    constexpr const char* kService = "org.librescrs.Agent.Test.PssRecord";
-    std::shared_ptr<sdbus::IConnection> serverConn = sdbus::createSessionBusConnection();
-    ASSERT_NE(serverConn, nullptr);
-    serverConn->requestName(sdbus::ServiceName{kService});
-
-    FakeResolver resolver;
-    AllowAllAuthorizer authz;
-    auto prompter = std::make_shared<NopPrompter>();
-    BusExporter exporter(*serverConn);
-    AgentCore core(resolver, authz, prompter, testCfgDir("dbus-pss-record") / "agent.conf",
-                   testCfgDir("dbus-pss-record") / "cache", makeResolveReaderCard(exporter),
-                   makeResolveCardKey(exporter));
-    exporter.observePresenceFrom(core.objectRegistry());
-    AgentFrontend frontend(exporter, serverConn, core, "t");
-
-    core.presenceModel().onReaderAdded("R0");
-    core.presenceModel().onCardInserted("R0", {0x3B, 0x01});
-
-    serverConn->enterEventLoopAsync();
-
-    auto clientConn = sdbus::createSessionBusConnection();
-    clientConn->enterEventLoopAsync();
-    auto proxy = sdbus::createProxy(*clientConn, sdbus::ServiceName{kService}, sdbus::ObjectPath{kRootPath});
-
-    // The reader that holds the card, and the card's path: the key the agent
-    // records that card's reads under.
-    ManagedObjects managed;
-    proxy->callMethod("GetManagedObjects")
-        .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
-        .storeResultsTo(managed);
-    std::string readerPath;
-    std::string cardPath;
-    for (const auto& [path, ifaces] : managed) {
-        const auto reader = ifaces.find(kReader1Iface);
-        if (reader == ifaces.end() || !reader->second.at("HasCard").get<bool>()) {
-            continue;
-        }
-        readerPath = path;
-        cardPath = reader->second.at("Card").get<sdbus::ObjectPath>();
-    }
-    ASSERT_FALSE(readerPath.empty()) << "no reader with a card was exported";
-    ASSERT_FALSE(cardPath.empty());
-
-    // What the call answers: the certIds, or the error name it raised.
-    const auto ask = [&](std::vector<std::string>& certIds) -> std::string {
-        certIds.clear(); // the demarshaller appends
-        try {
-            proxy->callMethod("PssCertificates")
+    const auto publicKey = [](std::vector<std::uint8_t> key) {
+        return [key](sdbus::IProxy& proxy) {
+            std::vector<std::uint8_t> modulus;
+            std::vector<std::uint8_t> exponent;
+            proxy.callMethod("PublicKey")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-                .withArguments(sdbus::ObjectPath{readerPath})
-                .storeResultsTo(certIds);
-            return {};
-        } catch (const sdbus::Error& e) {
-            return e.getName();
-        }
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, key)
+                .storeResultsTo(modulus, exponent);
+        };
     };
-
-    std::vector<std::string> certIds;
-    EXPECT_EQ(ask(certIds), "org.librescrs.Agent.Error.CommunicationError")
-        << "no read of the card has completed: the agent does not know, and must say so";
-
-    CertSnapshot signsPss;
-    signsPss.certId = "signs-pss";
-    signsPss.canSignPss = true;
-    CertSnapshot other;
-    other.certId = "pkcs1-only";
-    core.cardReadCache().putCertificates(cardPath, {other, signsPss}, {});
-    EXPECT_EQ(ask(certIds), "");
-    EXPECT_EQ(certIds, std::vector<std::string>{"signs-pss"});
-
-    core.cardReadCache().putCertificates(cardPath, {other}, {});
-    EXPECT_EQ(ask(certIds), "") << "a record with no such key is an answer, not an error";
-    EXPECT_TRUE(certIds.empty());
-
-    clientConn->leaveEventLoop();
-    serverConn->leaveEventLoop();
+    const auto ecPublicKey = [](std::vector<std::uint8_t> key) {
+        return [key](sdbus::IProxy& proxy) {
+            std::string crv;
+            std::vector<std::uint8_t> x;
+            std::vector<std::uint8_t> y;
+            proxy.callMethod("EcPublicKey")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, key)
+                .storeResultsTo(crv, x, y);
+        };
+    };
+    const auto derive = [](std::vector<std::uint8_t> key) {
+        return [key](sdbus::IProxy& proxy) {
+            std::vector<std::uint8_t> point(97, 0x11); // an uncompressed P-384 point's length
+            point[0] = 0x04;
+            std::vector<std::uint8_t> z;
+            proxy.callMethod("Derive")
+                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
+                .withArguments(sdbus::ObjectPath{kCardlessReader}, key, point)
+                .storeResultsTo(z);
+        };
+    };
+    for (const std::size_t length : {std::size_t{31}, std::size_t{33}}) {
+        const std::vector<std::uint8_t> key(length, 0xA5);
+        const auto tag = std::to_string(length);
+        EXPECT_EQ(pkcs11ErrorName(("org.librescrs.Agent.Test.PublicKeyLen" + tag).c_str(),
+                                  ("dbus-public-key-len-" + tag).c_str(), publicKey(key)),
+                  "org.librescrs.Agent.Error.InvalidRequest")
+            << "PublicKey, " << length << " bytes";
+        EXPECT_EQ(pkcs11ErrorName(("org.librescrs.Agent.Test.EcPublicKeyLen" + tag).c_str(),
+                                  ("dbus-ec-public-key-len-" + tag).c_str(), ecPublicKey(key)),
+                  "org.librescrs.Agent.Error.InvalidRequest")
+            << "EcPublicKey, " << length << " bytes";
+        EXPECT_EQ(pkcs11ErrorName(("org.librescrs.Agent.Test.DeriveLen" + tag).c_str(),
+                                  ("dbus-derive-len-" + tag).c_str(), derive(key)),
+                  "org.librescrs.Agent.Error.InvalidRequest")
+            << "Derive, " << length << " bytes";
+    }
+    // The control: 32 bytes get past the length check to the card lookup, so
+    // the refusals above are the length's.
+    const auto exact = keyIdentity();
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.PublicKeyLen32", "dbus-public-key-len-32", publicKey(exact)),
+              "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(
+        pkcs11ErrorName("org.librescrs.Agent.Test.EcPublicKeyLen32", "dbus-ec-public-key-len-32", ecPublicKey(exact)),
+        "org.librescrs.Agent.Error.UnknownCard");
+    EXPECT_EQ(pkcs11ErrorName("org.librescrs.Agent.Test.DeriveLen32", "dbus-derive-len-32", derive(exact)),
+              "org.librescrs.Agent.Error.UnknownCard");
 }
 
 TEST(DBusService, MultipleReadersAndCardsAllExported)

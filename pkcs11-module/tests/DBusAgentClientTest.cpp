@@ -5,11 +5,12 @@
 // The fake hosts:
 //   - org.freedesktop.DBus.ObjectManager on /org/librescrs/Agent (reader+card)
 //   - org.librescrs.Agent.Pkcs11_1 on the same path (CertDer/PublicKey/Login/
-//     Logout/PssCertificates/SignRaw/Decrypt/Derive) returning canned bytes or a
-//     chosen Error name; Login/SignRaw/Decrypt/Derive can answer late, as a
-//     PIN prompt does
+//     Logout/SignRaw/Decrypt/Derive) returning canned bytes or a chosen Error
+//     name, the key methods by key identity; Login/SignRaw/Decrypt/Derive can
+//     answer late, as a PIN prompt does
 //   - org.librescrs.Agent.Card1.ReadCertificates -> an Operation1 that emits
-//     Certificates1.Result then Operation1.Finished(Ok)
+//     Certificates1.Result (certificates + key records) then
+//     Operation1.Finished(Ok)
 // so DBusAgentClient::snapshot() can enumerate a card's signing certs end to end.
 
 #include "DBusAgentClient.h"
@@ -56,6 +57,7 @@ namespace {
 constexpr const char* kReader0 = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCard0 = "/org/librescrs/Agent/card/0";
 constexpr const char* kOp0 = "/org/librescrs/Agent/op/0";
+constexpr const char* kOpHeld = "/org/librescrs/Agent/op/held";
 constexpr const char* kReader1 = "/org/librescrs/Agent/reader/1";
 constexpr const char* kCard1 = "/org/librescrs/Agent/card/1";
 
@@ -70,10 +72,35 @@ const std::vector<std::uint8_t> kCannedDer = {0x30, 0x82, 0x01};
 const std::vector<std::uint8_t> kCannedModulus = {0xC4, 0x07, 0x19, 0x2A, 0x3B, 0x4C}; // non-zero MSB
 const std::vector<std::uint8_t> kCannedExponent = {0x01, 0x00, 0x01};
 
+// The key the served certificate offers, in the agent's wire spelling and as
+// the client names it.
+const std::vector<std::uint8_t> kKeyBytes(32, 0x4B);
+const LibreSCRS::Agent::KeyIdentityBytes kKey = LibreSCRS::Agent::keyIdentityFrom(kKeyBytes).value();
+
 // The RSA key of a successful publicKey(); a test that reached here asserted has_value().
 const LibreSCRS::Agent::Operations::RsaPublicKey& rsaOf(const PublicKeyResult& r)
 {
     return std::get<LibreSCRS::Agent::Operations::RsaPublicKey>(*r);
+}
+
+// A key's record in the agent's own words: a PIN-protected RSA key, active,
+// that the agent does not sign RSA-PSS with.
+KeyRecordWire wellFormedKeyRecord(const std::vector<std::uint8_t>& identity)
+{
+    return {{"key_identity", sdbus::Variant{identity}},
+            {"label", sdbus::Variant{std::string{"Signing key"}}},
+            {"key_type", sdbus::Variant{std::string{"RSA"}}},
+            {"key_bits", sdbus::Variant{std::uint32_t{2048}}},
+            {"can_sign", sdbus::Variant{true}},
+            {"can_decipher", sdbus::Variant{true}},
+            {"can_derive", sdbus::Variant{false}},
+            {"can_sign_pss", sdbus::Variant{false}},
+            {"always_authenticate", sdbus::Variant{false}},
+            {"protection", sdbus::Variant{std::string{"pin"}}},
+            {"pin_id", sdbus::Variant{std::string{"0x81"}}},
+            {"activation_pending", sdbus::Variant{false}},
+            {"activatable", sdbus::Variant{false}},
+            {"card_id", sdbus::Variant{std::vector<std::uint8_t>{0x0C}}}};
 }
 
 // Configurable fake agent. Each Pkcs11_1 method returns its canned bytes or, if
@@ -92,6 +119,15 @@ public:
         // exported below (matches the real agent's GetManagedObjects shape).
         m_root->addObjectManager();
 
+        // Every call on Pkcs11_1 is counted, a method this fake does not serve
+        // included: the match sees the call before the object answers it.
+        m_pkcs11CallWatch = conn.addMatch(
+            "type='method_call',interface='" + std::string{kPkcs11Iface} + "'",
+            [this](sdbus::Message) { ++m_pkcs11Calls; }, sdbus::return_slot);
+        m_listingWatch = conn.addMatch(
+            "type='method_call',interface='" + std::string{kObjectManagerIface} + "',member='GetManagedObjects'",
+            [this](sdbus::Message) { ++m_listings; }, sdbus::return_slot);
+
         m_root
             ->addVTable(
                 sdbus::registerMethod("CertDer")
@@ -99,15 +135,16 @@ public:
                     .withInputParamNames("reader", "certId")
                     .withOutputParamNames("der"),
                 sdbus::registerMethod("PublicKey")
-                    .implementedAs([this](sdbus::ObjectPath, std::string)
+                    .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key)
                                        -> std::tuple<std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
                         if (!m_publicKeyError.empty())
                             throw sdbus::Error{sdbus::Error::Name{m_publicKeyError}, "pubkey err"};
                         ++m_publicKeyCalls;
                         std::lock_guard lk(m_modMtx);
+                        m_publicKeyArguments.push_back(std::move(key));
                         return {m_modulus, kCannedExponent};
                     })
-                    .withInputParamNames("reader", "certId")
+                    .withInputParamNames("reader", "keyIdentity")
                     .withOutputParamNames("modulus", "exponent"),
                 sdbus::registerMethod("Login")
                     .implementedAs([this](sdbus::Result<std::uint32_t>&& result, sdbus::ObjectPath) {
@@ -120,49 +157,37 @@ public:
                     .withInputParamNames("reader")
                     .withOutputParamNames("idleTimeoutSecs"),
                 sdbus::registerMethod("Logout").implementedAs([](sdbus::ObjectPath) {}).withInputParamNames("reader"),
-                sdbus::registerMethod("PssCertificates")
-                    .implementedAs([this](sdbus::ObjectPath) -> std::vector<std::string> {
-                        ++m_pssCalls;
-                        PssScript script;
-                        {
-                            const std::lock_guard lk(m_pssMtx);
-                            script = m_pss;
-                        }
-                        if (script.silence.count() > 0)
-                            std::this_thread::sleep_for(script.silence);
-                        if (!script.error.empty())
-                            throw sdbus::Error{sdbus::Error::Name{script.error}, "pss err"};
-                        return script.certIds;
-                    })
-                    .withInputParamNames("reader")
-                    .withOutputParamNames("certIds"),
                 sdbus::registerMethod("SignRaw")
                     .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
-                                          std::string, std::string, std::vector<std::uint8_t>) {
+                                          std::vector<std::uint8_t> key, std::string, std::vector<std::uint8_t>) {
+                        {
+                            const std::lock_guard lk(m_modMtx);
+                            m_lastSignKey = std::move(key);
+                        }
                         if (!m_signError.empty()) {
                             result.returnError(sdbus::Error{sdbus::Error::Name{m_signError}, "sign err"});
                             return;
                         }
                         answerLater(std::move(result), kCannedSig);
                     })
-                    .withInputParamNames("reader", "certId", "mech", "input")
+                    .withInputParamNames("reader", "keyIdentity", "mech", "input")
                     .withOutputParamNames("signature"),
                 sdbus::registerMethod("Decrypt")
                     .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
-                                          std::string, std::string, std::vector<std::uint8_t>) {
+                                          std::vector<std::uint8_t>, std::string, std::vector<std::uint8_t>) {
                         if (!m_decryptError.empty()) {
                             result.returnError(sdbus::Error{sdbus::Error::Name{m_decryptError}, "dec err"});
                             return;
                         }
                         answerLater(std::move(result), kCannedPlain);
                     })
-                    .withInputParamNames("reader", "certId", "mech", "ciphertext")
+                    .withInputParamNames("reader", "keyIdentity", "mech", "ciphertext")
                     .withOutputParamNames("plaintext"),
                 sdbus::registerMethod("Derive")
                     .implementedAs([this](sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath,
-                                          std::string,
+                                          std::vector<std::uint8_t>,
                                           std::vector<std::uint8_t>) { answerLater(std::move(result), kCannedZ); })
-                    .withInputParamNames("reader", "certId", "point")
+                    .withInputParamNames("reader", "keyIdentity", "point")
                     .withOutputParamNames("z"))
             .forInterface(sdbus::InterfaceName{kPkcs11Iface});
 
@@ -192,17 +217,18 @@ public:
         }
 
         m_op = sdbus::createObject(conn, sdbus::ObjectPath{kOp0});
-        m_op->addVTable(sdbus::registerSignal("Result").withParameters<std::vector<CertResultEntry>>("certificates"),
-                        sdbus::registerMethod("GetResult")
-                            .implementedAs([this]() -> std::vector<CertResultEntry> {
-                                const std::lock_guard lk(m_resultMtx);
-                                if (!m_completed)
-                                    throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.NoResult"},
-                                                       "no result"};
-                                ++m_getResultCalls;
-                                return m_lastResult;
-                            })
-                            .withOutputParamNames("certificates"))
+        m_op->addVTable(
+                sdbus::registerSignal("Result")
+                    .withParameters<std::vector<CertResultEntry>, std::vector<KeyRecordWire>>("certificates", "keys"),
+                sdbus::registerMethod("GetResult")
+                    .implementedAs([this]() -> std::tuple<std::vector<CertResultEntry>, std::vector<KeyRecordWire>> {
+                        const std::lock_guard lk(m_resultMtx);
+                        if (!m_completed)
+                            throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.NoResult"}, "no result"};
+                        ++m_getResultCalls;
+                        return {m_lastResult, m_lastKeys};
+                    })
+                    .withOutputParamNames("certificates", "keys"))
             .forInterface(sdbus::InterfaceName{kCertificatesIface});
         m_op->addVTable(sdbus::registerSignal("Finished")
                             .withParameters<std::uint32_t, std::uint32_t, std::string, std::string>(
@@ -271,17 +297,110 @@ public:
                             .withOutputParamNames("operation"))
             .forInterface(sdbus::InterfaceName{kCardIface});
     }
-    // What PssCertificates answers from now on: these certIds, or @p error
-    // when it is not empty, after staying silent for @p silence.
-    void answerRsaPssWith(std::vector<std::string> certIds, std::string error = {},
-                          std::chrono::milliseconds silence = {})
+    // How the served certificate names its key: the pairing token and the
+    // identity (empty: names none). Default: "proven" and kKeyBytes.
+    void nameTheKeyAs(std::string pairing, std::vector<std::uint8_t> identity)
     {
-        const std::lock_guard lk(m_pssMtx);
-        m_pss = PssScript{std::move(certIds), std::move(error), silence};
+        const std::lock_guard lk(m_resultMtx);
+        m_pairing = std::move(pairing);
+        m_certKeyIdentity = std::move(identity);
     }
-    [[nodiscard]] int rsaPssCalls() const
+    // Change the served key's record: set an entry, or erase it when @p value
+    // is empty.
+    void setKeyRecordEntry(const std::string& key, std::optional<sdbus::Variant> value)
     {
-        return m_pssCalls.load();
+        const std::lock_guard lk(m_resultMtx);
+        if (value)
+            m_keyRecord.insert_or_assign(key, std::move(*value));
+        else
+            m_keyRecord.erase(key);
+    }
+    // Serve a second certificate, "cert-second", offering the key @p identity
+    // beside a well-formed record of it.
+    void serveASecondCertificate(std::vector<std::uint8_t> identity)
+    {
+        const std::lock_guard lk(m_resultMtx);
+        m_secondKeyIdentity = std::move(identity);
+    }
+    // Serve the listing with no key record at all.
+    void serveNoKeyRecord()
+    {
+        const std::lock_guard lk(m_resultMtx);
+        m_serveKeyRecord = false;
+    }
+    // Hold the next read open until releaseTheHeldRead(). It answers on an
+    // operation of its own with the listing as it stood when it was asked
+    // for, so a read asked for after it can end before it.
+    void holdTheNextRead(sdbus::IConnection& conn)
+    {
+        m_held = sdbus::createObject(conn, sdbus::ObjectPath{kOpHeld});
+        m_held
+            ->addVTable(
+                sdbus::registerSignal("Result")
+                    .withParameters<std::vector<CertResultEntry>, std::vector<KeyRecordWire>>("certificates", "keys"),
+                sdbus::registerMethod("GetResult")
+                    .implementedAs([this]() -> std::tuple<std::vector<CertResultEntry>, std::vector<KeyRecordWire>> {
+                        const std::lock_guard lk(m_resultMtx);
+                        if (!m_heldCompleted)
+                            throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.NoResult"}, "no result"};
+                        return {m_heldResult, m_heldKeys};
+                    })
+                    .withOutputParamNames("certificates", "keys"))
+            .forInterface(sdbus::InterfaceName{kCertificatesIface});
+        m_held
+            ->addVTable(sdbus::registerSignal("Finished")
+                            .withParameters<std::uint32_t, std::uint32_t, std::string, std::string>(
+                                "status", "errorCode", "msgKey", "msgFallback"),
+                        sdbus::registerProperty("Completed").withGetter([this] {
+                            const std::lock_guard lk(m_resultMtx);
+                            return m_heldCompleted;
+                        }),
+                        sdbus::registerProperty("Status").withGetter([] { return std::uint32_t{0}; }),
+                        sdbus::registerProperty("ErrorCode").withGetter([] { return std::uint32_t{0}; }),
+                        sdbus::registerMethod("Cancel").implementedAs([] {}))
+            .forInterface(sdbus::InterfaceName{kOperation1Iface});
+        m_holdNextRead = true;
+    }
+    [[nodiscard]] bool aReadIsHeld() const
+    {
+        return m_readHeld.load();
+    }
+    void releaseTheHeldRead()
+    {
+        std::vector<CertResultEntry> certs;
+        std::vector<KeyRecordWire> keys;
+        {
+            const std::lock_guard lk(m_resultMtx);
+            m_heldCompleted = true;
+            certs = m_heldResult;
+            keys = m_heldKeys;
+        }
+        m_held->emitSignal(sdbus::SignalName{"Result"})
+            .onInterface(sdbus::InterfaceName{kCertificatesIface})
+            .withArguments(certs, keys);
+        m_held->emitSignal(sdbus::SignalName{"Finished"})
+            .onInterface(sdbus::InterfaceName{kOperation1Iface})
+            .withArguments(std::uint32_t{0}, std::uint32_t{0}, std::string{}, std::string{});
+    }
+    // Every GetManagedObjects that arrived: each is one listing the client asked for.
+    [[nodiscard]] int listings() const
+    {
+        return m_listings.load();
+    }
+    // Every call that arrived on Pkcs11_1, a method this fake does not serve included.
+    [[nodiscard]] int pkcs11Calls() const
+    {
+        return m_pkcs11Calls.load();
+    }
+    [[nodiscard]] std::vector<std::uint8_t> lastSignKey()
+    {
+        const std::lock_guard lk(m_modMtx);
+        return m_lastSignKey;
+    }
+    [[nodiscard]] std::vector<std::vector<std::uint8_t>> publicKeyArguments()
+    {
+        const std::lock_guard lk(m_modMtx);
+        return m_publicKeyArguments;
     }
     // Start every read and never end it: a CAN window nobody answers.
     void neverFinishReads()
@@ -379,19 +498,32 @@ private:
         }
         if (m_neverFinishReads)
             return sdbus::ObjectPath{kOp0};
+        if (m_holdNextRead.exchange(false)) {
+            const auto certs = certificates(m_subjectCn);
+            const auto keys = keyRecords();
+            {
+                const std::lock_guard lk(m_resultMtx);
+                m_heldResult = certs;
+                m_heldKeys = keys;
+            }
+            m_readHeld = true;
+            return sdbus::ObjectPath{kOpHeld};
+        }
         if (m_emitBeforeReply) {
             finishRead(m_subjectCn);
             return sdbus::ObjectPath{kOp0};
         }
         if (m_resultBeforeReplyFinishLater) {
             const auto certs = certificates(m_subjectCn);
+            const auto keys = keyRecords();
             {
                 const std::lock_guard lk(m_resultMtx);
                 m_lastResult = certs;
+                m_lastKeys = keys;
             }
             m_op->emitSignal(sdbus::SignalName{"Result"})
                 .onInterface(sdbus::InterfaceName{kCertificatesIface})
-                .withArguments(certs);
+                .withArguments(certs, keys);
             std::thread([this] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(80));
                 {
@@ -411,7 +543,7 @@ private:
         return sdbus::ObjectPath{kOp0};
     }
 
-    static std::vector<CertResultEntry> certificates(const std::string& cn)
+    std::vector<CertResultEntry> certificates(const std::string& cn)
     {
         CertFieldGroups fields;
         if (!cn.empty()) {
@@ -430,8 +562,32 @@ private:
                           std::vector<std::uint8_t>{0x01},
                           std::string{"RSA"},
                           std::uint32_t{2048},
-                          false};
-        return {e};
+                          false,
+                          std::string{},
+                          std::vector<std::uint8_t>{}};
+        CertResultEntry second = e;
+        {
+            const std::lock_guard lk(m_resultMtx);
+            e.get<12>() = m_pairing;
+            e.get<13>() = m_certKeyIdentity;
+            if (m_secondKeyIdentity.empty())
+                return {e};
+            second.get<0>() = "cert-second";
+            second.get<12>() = "proven";
+            second.get<13>() = m_secondKeyIdentity;
+        }
+        return {e, second};
+    }
+
+    std::vector<KeyRecordWire> keyRecords()
+    {
+        const std::lock_guard lk(m_resultMtx);
+        std::vector<KeyRecordWire> out;
+        if (m_serveKeyRecord)
+            out.push_back(m_keyRecord);
+        if (!m_secondKeyIdentity.empty())
+            out.push_back(wellFormedKeyRecord(m_secondKeyIdentity));
+        return out;
     }
 
     void emitFinished()
@@ -449,20 +605,23 @@ private:
             {
                 const std::lock_guard lk(m_resultMtx);
                 m_lastResult.clear();
+                m_lastKeys.clear();
                 m_completed = true;
             }
             emitFinished();
             return;
         }
         const auto certs = certificates(cn);
+        const auto keys = keyRecords();
         {
             const std::lock_guard lk(m_resultMtx);
             m_lastResult = certs;
+            m_lastKeys = keys;
             m_completed = true;
         }
         m_op->emitSignal(sdbus::SignalName{"Result"})
             .onInterface(sdbus::InterfaceName{kCertificatesIface})
-            .withArguments(certs);
+            .withArguments(certs, keys);
         emitFinished();
     }
 
@@ -511,18 +670,31 @@ private:
     std::atomic<bool> m_resultBeforeReplyFinishLater{false};
     std::atomic<bool> m_refuseNextRead{false};
     std::atomic<int> m_getResultCalls{0};
-    struct PssScript
-    {
-        std::vector<std::string> certIds;
-        std::string error;
-        std::chrono::milliseconds silence{0};
-    };
-    std::mutex m_pssMtx;
-    PssScript m_pss;
-    std::atomic<int> m_pssCalls{0};
+    std::vector<std::uint8_t> m_lastSignKey;
+    std::vector<std::vector<std::uint8_t>> m_publicKeyArguments;
+    // Declared before the watch that counts into it, so the watch is gone
+    // before the count is.
+    std::atomic<int> m_pkcs11Calls{0};
+    sdbus::Slot m_pkcs11CallWatch;
+    std::atomic<int> m_listings{0};
+    sdbus::Slot m_listingWatch;
+    std::atomic<bool> m_holdNextRead{false};
+    std::atomic<bool> m_readHeld{false};
+    bool m_heldCompleted = false;
+    std::vector<CertResultEntry> m_heldResult;
+    std::vector<KeyRecordWire> m_heldKeys;
     std::mutex m_resultMtx;
     bool m_completed = false;
     std::vector<CertResultEntry> m_lastResult;
+    std::vector<KeyRecordWire> m_lastKeys;
+    std::string m_pairing{"proven"};
+    std::vector<std::uint8_t> m_certKeyIdentity = kKeyBytes;
+    bool m_serveKeyRecord = true;
+    // The served key's record.
+    KeyRecordWire m_keyRecord = wellFormedKeyRecord(kKeyBytes);
+    std::vector<std::uint8_t> m_secondKeyIdentity; // empty: no second certificate
+    // Last, so the held read's object goes before the state it answers from.
+    std::unique_ptr<sdbus::IObject> m_held;
 };
 
 struct BusFixture
@@ -547,6 +719,24 @@ struct BusFixture
     }
 };
 
+// The slot listing a loader makes before it uses a key: the listing is what
+// offers the key to the client.
+void listSlots(DBusAgentClient& client)
+{
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 1u);
+}
+
+// The card is pulled: the client forgets its listing, and the next snapshot()
+// asks the agent again.
+void forgetTheListing(BusFixture& bus)
+{
+    bus.fake->emitInterfacesRemoved();
+    // Let the client's event loop dispatch the signal.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+
 } // namespace
 
 TEST(DBusAgentClient, MapErrorNamePure)
@@ -566,8 +756,9 @@ TEST(DBusAgentClient, SignRawReturnsCannedSignature)
     BusFixture bus;
     DBusAgentClient client;
     ASSERT_TRUE(client.connected());
+    listSlots(client);
     const std::vector<std::uint8_t> input{0x01, 0x02};
-    auto r = client.signRaw(kReader0, "cert-abc", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+    auto r = client.signRaw(kReader0, kKey, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
     EXPECT_EQ(r.status, Status::Ok);
     EXPECT_EQ(r.bytes, kCannedSig);
 }
@@ -576,8 +767,9 @@ TEST(DBusAgentClient, DecryptReturnsCannedPlaintext)
 {
     BusFixture bus;
     DBusAgentClient client;
+    listSlots(client);
     const std::vector<std::uint8_t> input{0x09};
-    auto r = client.decrypt(kReader0, "cert-abc", input);
+    auto r = client.decrypt(kReader0, kKey, input);
     EXPECT_EQ(r.status, Status::Ok);
     EXPECT_EQ(r.bytes, kCannedPlain);
 }
@@ -604,7 +796,8 @@ TEST(DBusAgentClient, PublicKeyReturnsModulusAndExponent)
 {
     BusFixture bus;
     DBusAgentClient client;
-    auto r = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    listSlots(client);
+    auto r = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_TRUE(r.has_value()) << static_cast<int>(r.error());
     EXPECT_EQ(rsaOf(r).modulus, kCannedModulus);
     EXPECT_EQ(rsaOf(r).exponent, kCannedExponent);
@@ -617,13 +810,14 @@ TEST(DBusAgentClient, PublicKeyServesFromCacheOnSecondCall)
     // fake swaps in between is NOT observed).
     BusFixture bus;
     DBusAgentClient client;
-    auto r1 = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    listSlots(client);
+    auto r1 = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_TRUE(r1.has_value());
     EXPECT_EQ(rsaOf(r1).modulus, kCannedModulus);
     EXPECT_EQ(bus.fake->publicKeyCalls(), 1);
 
     bus.fake->setModulus({0xDE, 0xAD, 0xBE, 0xEF});
-    auto r2 = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    auto r2 = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_TRUE(r2.has_value());
     EXPECT_EQ(rsaOf(r2).modulus, kCannedModulus) << "second call served from cache, not re-fetched";
     EXPECT_EQ(bus.fake->publicKeyCalls(), 1) << "no second round-trip";
@@ -637,7 +831,8 @@ TEST(DBusAgentClient, PublicKeyCacheClearedOnCardRemove)
     // modulus IS returned (a fresh round-trip happened).
     BusFixture bus;
     DBusAgentClient client;
-    auto r1 = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    listSlots(client);
+    auto r1 = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_TRUE(r1.has_value());
     EXPECT_EQ(rsaOf(r1).modulus, kCannedModulus);
     EXPECT_EQ(bus.fake->publicKeyCalls(), 1);
@@ -649,7 +844,7 @@ TEST(DBusAgentClient, PublicKeyCacheClearedOnCardRemove)
     // Let the client's async event loop dispatch the signal + clear the cache.
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    auto r2 = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    auto r2 = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_TRUE(r2.has_value());
     EXPECT_EQ(rsaOf(r2).modulus, swapped) << "card-remove must clear the pubKeyCache (stale key served otherwise)";
     EXPECT_EQ(bus.fake->publicKeyCalls(), 2) << "a fresh round-trip happened after the cache clear";
@@ -659,7 +854,8 @@ TEST(DBusAgentClient, PublicKeyKeyNotFoundMapped)
 {
     BusFixture bus(true, "None", [](FakeAgent& f) { f.setPublicKeyError("org.librescrs.Agent.Error.KeyNotFound"); });
     DBusAgentClient client;
-    auto r = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    listSlots(client);
+    auto r = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), Status::KeyNotFound);
 }
@@ -668,7 +864,8 @@ TEST(DBusAgentClient, PublicKeyNotSupportedMapped)
 {
     BusFixture bus(true, "None", [](FakeAgent& f) { f.setPublicKeyError("org.librescrs.Agent.Error.NotSupported"); });
     DBusAgentClient client;
-    auto r = client.publicKey(kReader0, "cert-abc", LibreSCRS::Agent::KeyType::Rsa);
+    listSlots(client);
+    auto r = client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), Status::NotSupported);
 }
@@ -677,8 +874,9 @@ TEST(DBusAgentClient, NotLoggedInErrorMapped)
 {
     BusFixture bus(true, "None", [](FakeAgent& f) { f.setSignError("org.librescrs.Agent.Error.UserNotLoggedIn"); });
     DBusAgentClient client;
+    listSlots(client);
     const std::vector<std::uint8_t> input{0x01};
-    auto r = client.signRaw(kReader0, "cert-abc", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+    auto r = client.signRaw(kReader0, kKey, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
     EXPECT_EQ(r.status, Status::UserNotLoggedIn);
 }
 
@@ -686,8 +884,9 @@ TEST(DBusAgentClient, NotSupportedErrorMapped)
 {
     BusFixture bus(true, "None", [](FakeAgent& f) { f.setSignError("org.librescrs.Agent.Error.NotSupported"); });
     DBusAgentClient client;
+    listSlots(client);
     const std::vector<std::uint8_t> input{0x01};
-    auto r = client.signRaw(kReader0, "cert-abc", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+    auto r = client.signRaw(kReader0, kKey, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
     EXPECT_EQ(r.status, Status::NotSupported);
 }
 
@@ -951,108 +1150,319 @@ TEST(DBusAgentClient, AReadThatOutlastsItsBudgetIsCancelledAtTheAgent)
     conn->leaveEventLoop();
 }
 
-// --- which keys sign RSA-PSS: one question per card, after its certificates ---
+// --- the keys of a listing: what the key records say, read the socket's way ---
 
 namespace {
 
-constexpr const char* kUnknownMethod = "org.freedesktop.DBus.Error.UnknownMethod";
-
-// Whether the one certificate of the one card in @p snap signs RSA-PSS;
-// nullopt when the snapshot does not hold exactly that.
-std::optional<bool> theCertificateSignsRsaPss(const AgentSnapshot& snap)
+// The one certificate of the one card in @p snap; nullptr when the snapshot
+// does not hold exactly that.
+const CertEntry* theOnlyCertificate(const AgentSnapshot& snap)
 {
     if (snap.readers.size() != 1 || snap.readers[0].certs.size() != 1)
-        return std::nullopt;
-    return snap.readers[0].certs[0].canSignPss;
+        return nullptr;
+    return &snap.readers[0].certs[0];
 }
 
 } // namespace
 
-// The agent's answer names the certificates; a certId this client does not
-// hold is ignored. The answer is a verdict: it is kept with the snapshot and
-// the next slot query does not ask again.
-TEST(DBusAgentClient, TheRsaPssAnswerMarksTheNamedCertificateAndIsKept)
+// A raw signature names the key by its identity, as the bus spells it.
+TEST(DBusAgentClient, SignRawSendsKeyIdentity)
 {
-    BusFixture bus(true, "None", [](FakeAgent& f) { f.answerRsaPssWith({"no-such-cert", "cert-abc"}); });
+    BusFixture bus;
     DBusAgentClient client;
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true});
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true});
-    EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "an answer is kept until a reader or card changes";
-    EXPECT_EQ(bus.fake->readCalls(), 1);
+    listSlots(client);
+    const std::vector<std::uint8_t> input{0x01, 0x02};
+    const auto r = client.signRaw(kReader0, kKey, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+    ASSERT_EQ(r.status, Status::Ok);
+    EXPECT_EQ(bus.fake->lastSignKey(), kKeyBytes);
 }
 
-// An answer that does not name the certificate is a verdict too -- an empty
-// one, and one naming only some other certificate.
-TEST(DBusAgentClient, ACertificateTheRsaPssAnswerDoesNotNameDoesNotSignIt)
+// The public half is cached by the identity the call names: another key is
+// another round trip, the same key is none.
+TEST(DBusAgentClient, PublicKeyCacheIsKeyedByKeyIdentity)
 {
-    for (const std::vector<std::string>& answer : {std::vector<std::string>{}, std::vector<std::string>{"other"}}) {
-        BusFixture bus(true, "None", [&answer](FakeAgent& f) { f.answerRsaPssWith(answer); });
+    LibreSCRS::Agent::KeyIdentityBytes other = kKey;
+    other.back() ^= 0x01;
+    BusFixture bus(true, "None", [&other](FakeAgent& f) { f.serveASecondCertificate({other.begin(), other.end()}); });
+    DBusAgentClient client;
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 2u);
+    ASSERT_TRUE(client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa).has_value());
+    ASSERT_TRUE(client.publicKey(kReader0, other, LibreSCRS::Agent::KeyType::Rsa).has_value());
+    ASSERT_TRUE(client.publicKey(kReader0, kKey, LibreSCRS::Agent::KeyType::Rsa).has_value());
+    ASSERT_TRUE(client.publicKey(kReader0, other, LibreSCRS::Agent::KeyType::Rsa).has_value());
+    const std::vector<std::vector<std::uint8_t>> asked{kKeyBytes, {other.begin(), other.end()}};
+    EXPECT_EQ(bus.fake->publicKeyArguments(), asked);
+}
+
+// The entry names the key its certificate offers.
+TEST(DBusAgentClient, TheEntryCarriesTheOfferedKeysIdentity)
+{
+    BusFixture bus;
+    DBusAgentClient client;
+    const auto snap = client.snapshot();
+    const auto* cert = theOnlyCertificate(snap);
+    ASSERT_NE(cert, nullptr);
+    EXPECT_EQ(cert->keyIdentity, kKey);
+}
+
+// RSA-PSS is what the key's record says, and nothing else.
+TEST(DBusAgentClient, CanSignPssComesFromTheKeysArgument)
+{
+    for (const bool signsPss : {true, false}) {
+        BusFixture bus(true, "None",
+                       [signsPss](FakeAgent& f) { f.setKeyRecordEntry("can_sign_pss", sdbus::Variant{signsPss}); });
         DBusAgentClient client;
-        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
-        (void)client.snapshot();
-        EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "an answer is kept until a reader or card changes";
+        const auto snap = client.snapshot();
+        const auto* cert = theOnlyCertificate(snap);
+        ASSERT_NE(cert, nullptr) << signsPss;
+        EXPECT_EQ(cert->canSignPss, signsPss);
     }
 }
 
-// An agent from before the question answers UnknownMethod: it signs RSA-PSS
-// with no key. That stands for the snapshot, which is complete -- the next slot
-// query asks nothing -- and nothing is remembered beyond it: once a reader or
-// card changes, the agent is asked again, once.
-TEST(DBusAgentClient, AnAgentWithoutTheRsaPssQuestionIsAskedOncePerCardChange)
+// Listing the slots asks Pkcs11_1 nothing: the key records carry every fact a
+// slot needs, RSA-PSS included.
+TEST(DBusAgentClient, ASnapshotMakesNoPkcs11Call)
 {
-    BusFixture bus(true, "None", [](FakeAgent& f) { f.answerRsaPssWith({}, kUnknownMethod); });
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.setKeyRecordEntry("can_sign_pss", sdbus::Variant{true}); });
     DBusAgentClient client;
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
-    EXPECT_EQ(bus.fake->rsaPssCalls(), 1) << "the snapshot is complete: it must not be asked for again";
+    const auto snap = client.snapshot();
+    ASSERT_NE(theOnlyCertificate(snap), nullptr);
     EXPECT_EQ(bus.fake->readCalls(), 1);
-
-    bus.fake->emitInterfacesRemoved();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the client's loop dispatches it
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false});
-    (void)client.snapshot();
-    EXPECT_EQ(bus.fake->rsaPssCalls(), 2) << "asked again after the change, and only once";
+    EXPECT_EQ(bus.fake->pkcs11Calls(), 0);
 }
 
-// The agent could not say -- no read of the card is on its record, or it sees
-// no card there. That is not "no such key": the snapshot goes out without
-// RSA-PSS and the next slot query asks again, with no reader or card change in
-// between, so the mechanism appears as soon as the agent can answer.
-TEST(DBusAgentClient, AnRsaPssQuestionTheAgentCouldNotAnswerIsAskedAgain)
+// A key the card reports as not yet usable signs only when the agent can
+// activate it; one it cannot is refused before any PIN, by the rule the socket
+// transport applies through the same certEntryFrom.
+TEST(DBusAgentClient, InactiveKeyWithoutProvenActivationHasNoSign)
 {
-    for (const char* refusal : {kErrCommunication, kErrUnknownCard}) {
-        BusFixture bus(true, "None", [refusal](FakeAgent& f) { f.answerRsaPssWith({"cert-abc"}, refusal); });
+    struct Case
+    {
+        bool pending;
+        bool activatable;
+        bool signs;
+    };
+    for (const Case c : {Case{true, false, false}, Case{true, true, true}, Case{false, false, true}}) {
+        BusFixture bus(true, "None", [c](FakeAgent& f) {
+            f.setKeyRecordEntry("activation_pending", sdbus::Variant{c.pending});
+            f.setKeyRecordEntry("activatable", sdbus::Variant{c.activatable});
+        });
         DBusAgentClient client;
-        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false})
-            << refusal << ": the certificate is still served, without RSA-PSS";
-        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{false}) << refusal;
-        EXPECT_EQ(bus.fake->rsaPssCalls(), 2) << refusal << ": a refusal is not kept as a verdict";
-
-        bus.fake->answerRsaPssWith({"cert-abc"});
-        EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true}) << refusal;
-        (void)client.snapshot();
-        EXPECT_EQ(bus.fake->rsaPssCalls(), 3) << refusal << ": the answer, once there, is kept";
+        const auto snap = client.snapshot();
+        const auto* cert = theOnlyCertificate(snap);
+        ASSERT_NE(cert, nullptr) << c.pending << c.activatable;
+        EXPECT_EQ(cert->canSign, c.signs) << "pending=" << c.pending << " activatable=" << c.activatable;
     }
 }
 
-// No answer within the two seconds the question is given is no verdict either.
-// The wait is the real one: the budget is the module's own constant.
-TEST(DBusAgentClient, AnRsaPssQuestionLeftUnansweredIsAskedAgain)
+// Only a pairing that offers a key makes the certificate a pair; one the
+// client does not know offers none, and the key it named is dropped.
+TEST(DBusAgentClient, OnlyAnOfferingPairingMakesAPair)
 {
-    BusFixture bus(true, "None",
-                   [](FakeAgent& f) { f.answerRsaPssWith({"cert-abc"}, {}, std::chrono::milliseconds(3000)); });
+    for (const char* pairing : {"proven", "cardDeclared"}) {
+        BusFixture bus(true, "None", [pairing](FakeAgent& f) { f.nameTheKeyAs(pairing, kKeyBytes); });
+        DBusAgentClient client;
+        EXPECT_NE(theOnlyCertificate(client.snapshot()), nullptr) << pairing;
+    }
+    for (const char* pairing : {"noKey", "keyMismatch"}) {
+        BusFixture bus(true, "None", [pairing](FakeAgent& f) { f.nameTheKeyAs(pairing, {}); });
+        DBusAgentClient client;
+        const auto snap = client.snapshot();
+        ASSERT_EQ(snap.readers.size(), 1u) << pairing;
+        EXPECT_TRUE(snap.readers[0].certs.empty()) << pairing;
+    }
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.nameTheKeyAs("aNewerPairing", kKeyBytes); });
     DBusAgentClient client;
-    const auto asked = std::chrono::steady_clock::now();
-    const auto first = client.snapshot();
-    const auto waited = std::chrono::steady_clock::now() - asked;
-    EXPECT_EQ(theCertificateSignsRsaPss(first), std::optional<bool>{false})
-        << "the certificate is still served, without RSA-PSS";
-    EXPECT_GE(waited, std::chrono::milliseconds(1900)) << "the question is given its whole budget";
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    EXPECT_TRUE(snap.readers[0].certs.empty()) << "a pairing this client does not know offers no key";
+}
 
-    bus.fake->answerRsaPssWith({"cert-abc"});
-    EXPECT_EQ(theCertificateSignsRsaPss(client.snapshot()), std::optional<bool>{true})
-        << "the next slot query asks again";
-    EXPECT_EQ(bus.fake->rsaPssCalls(), 2);
+// A key the listing has no record of is not offered: the record is where
+// what the key may do lives.
+TEST(DBusAgentClient, AKeyWithoutARecordIsNotOffered)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.serveNoKeyRecord(); });
+    DBusAgentClient client;
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    EXPECT_TRUE(snap.readers[0].certs.empty());
+}
+
+// A listing the socket transport refuses whole is refused whole here too: no
+// certificate of it is served, and the next slot query asks again.
+TEST(DBusAgentClient, AMalformedListingIsRefusedWholeAndAskedForAgain)
+{
+    struct Case
+    {
+        const char* what;
+        std::function<void(FakeAgent&)> script;
+    };
+    const std::vector<std::uint8_t> shortKey(31, 0x4B);
+    const std::vector<Case> cases{
+        {"a certificate naming a key of 31 bytes", [&](FakeAgent& f) { f.nameTheKeyAs("proven", shortKey); }},
+        {"a key named beside noKey", [](FakeAgent& f) { f.nameTheKeyAs("noKey", kKeyBytes); }},
+        {"a key named beside keyMismatch", [](FakeAgent& f) { f.nameTheKeyAs("keyMismatch", kKeyBytes); }},
+        {"a short key named beside an unknown pairing",
+         [&](FakeAgent& f) { f.nameTheKeyAs("aNewerPairing", shortKey); }},
+        {"a key record of 31 bytes",
+         [&](FakeAgent& f) { f.setKeyRecordEntry("key_identity", sdbus::Variant{shortKey}); }},
+        {"a key record without an identity", [](FakeAgent& f) { f.setKeyRecordEntry("key_identity", {}); }},
+        {"a PIN-protected key naming no PIN", [](FakeAgent& f) { f.setKeyRecordEntry("pin_id", {}); }},
+        {"an unprotected key naming a PIN",
+         [](FakeAgent& f) { f.setKeyRecordEntry("protection", sdbus::Variant{std::string{"none"}}); }},
+        {"a key of unknown protection naming a PIN",
+         [](FakeAgent& f) { f.setKeyRecordEntry("protection", sdbus::Variant{std::string{"unknown"}}); }},
+        {"a key identity that is a string (ay)",
+         [](FakeAgent& f) { f.setKeyRecordEntry("key_identity", sdbus::Variant{std::string(32, 'K')}); }},
+        {"a text entry that is a number (s)",
+         [](FakeAgent& f) { f.setKeyRecordEntry("label", sdbus::Variant{std::uint32_t{7}}); }},
+        {"key bits that are a numeric string (u)",
+         [](FakeAgent& f) { f.setKeyRecordEntry("key_bits", sdbus::Variant{std::string{"2048"}}); }},
+        {"a boolean entry that is a string (b)",
+         [](FakeAgent& f) { f.setKeyRecordEntry("activatable", sdbus::Variant{std::string{"yes"}}); }},
+    };
+    for (const auto& c : cases) {
+        BusFixture bus(true, "None", c.script);
+        DBusAgentClient client;
+        const auto snap = client.snapshot();
+        ASSERT_EQ(snap.readers.size(), 1u) << c.what;
+        EXPECT_TRUE(snap.readers[0].certs.empty()) << c.what;
+        (void)client.snapshot();
+        EXPECT_EQ(bus.fake->readCalls(), 2) << c.what << ": a refused listing is not kept";
+    }
+}
+
+// Refused whole means every certificate of the listing: a well-formed second
+// certificate, beside a well-formed record of its own key, is not served
+// either when another entry or record of the listing is malformed.
+TEST(DBusAgentClient, AMalformedListingDropsAWellFormedSecondCertificateToo)
+{
+    const std::vector<std::uint8_t> secondKey(32, 0x5C);
+    {
+        BusFixture bus(true, "None", [&](FakeAgent& f) { f.serveASecondCertificate(secondKey); });
+        DBusAgentClient client;
+        const auto snap = client.snapshot();
+        ASSERT_EQ(snap.readers.size(), 1u);
+        EXPECT_EQ(snap.readers[0].certs.size(), 2u) << "the control: both certificates are served";
+    }
+    struct Case
+    {
+        const char* what;
+        std::function<void(FakeAgent&)> script;
+    };
+    const std::vector<std::uint8_t> shortKey(31, 0x4B);
+    const std::vector<Case> cases{
+        {"the other certificate naming a key of 31 bytes", [&](FakeAgent& f) { f.nameTheKeyAs("proven", shortKey); }},
+        {"the other key's record with an entry of the wrong type",
+         [](FakeAgent& f) { f.setKeyRecordEntry("key_bits", sdbus::Variant{std::string{"2048"}}); }},
+        {"the other key's record naming no PIN", [](FakeAgent& f) { f.setKeyRecordEntry("pin_id", {}); }},
+    };
+    for (const auto& c : cases) {
+        BusFixture bus(true, "None", [&](FakeAgent& f) {
+            f.serveASecondCertificate(secondKey);
+            c.script(f);
+        });
+        DBusAgentClient client;
+        const auto snap = client.snapshot();
+        ASSERT_EQ(snap.readers.size(), 1u) << c.what;
+        EXPECT_TRUE(snap.readers[0].certs.empty()) << c.what;
+    }
+}
+
+// A key no certificate of the last listing offers is answered KeyNotFound by
+// the client itself, by every key call, without asking the agent, as the
+// socket client answers it. Every listing rebuilds what is offered.
+TEST(DBusAgentClient, AKeyTheLastListingDoesNotOfferIsRefusedWithoutAskingTheAgent)
+{
+    BusFixture bus;
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    LibreSCRS::Agent::KeyIdentityBytes other = kKey;
+    other.back() ^= 0x01;
+    const std::vector<std::uint8_t> input{0x01, 0x02};
+    const auto everyKeyCall = [&](const LibreSCRS::Agent::KeyIdentityBytes& key) {
+        std::vector<Status> out;
+        out.push_back(client.signRaw(kReader0, key, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input).status);
+        out.push_back(client.decrypt(kReader0, key, input).status);
+        out.push_back(client.derive(kReader0, key, input).status);
+        const auto pub = client.publicKey(kReader0, key, LibreSCRS::Agent::KeyType::Rsa);
+        out.push_back(pub ? Status::Ok : pub.error());
+        return out;
+    };
+    const std::vector<Status> refused(4, Status::KeyNotFound);
+    const std::vector<Status> served(4, Status::Ok);
+
+    EXPECT_EQ(everyKeyCall(kKey), refused) << "before a listing, no key is offered";
+    listSlots(client);
+    EXPECT_EQ(everyKeyCall(other), refused) << "a key no certificate of the listing offers";
+    EXPECT_EQ(bus.fake->pkcs11Calls(), 0) << "refused without asking the agent";
+    EXPECT_EQ(everyKeyCall(kKey), served);
+    EXPECT_EQ(bus.fake->pkcs11Calls(), 4);
+
+    // The next listing offers the key no more.
+    bus.fake->nameTheKeyAs("noKey", {});
+    forgetTheListing(bus);
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    EXPECT_TRUE(snap.readers[0].certs.empty());
+    EXPECT_EQ(everyKeyCall(kKey), refused) << "what is offered is rebuilt by every listing";
+    EXPECT_EQ(bus.fake->pkcs11Calls(), 4);
+}
+
+// Two listings can overlap: a slot query asks again while an older listing
+// still waits on a card. The older one ending last keeps neither its slots nor
+// the keys it offers over what the newer one found.
+TEST(DBusAgentClient, AnOlderListingThatEndsLastDoesNotOverwriteANewerOne)
+{
+    BusFixture bus;
+    bus.fake->holdTheNextRead(*bus.serverConn);
+    DBusAgentClient client;
+    ASSERT_TRUE(client.connected());
+    const auto certCount = [](const AgentSnapshot& snap) {
+        return snap.readers.size() == 1 ? static_cast<int>(snap.readers[0].certs.size()) : -1;
+    };
+
+    AgentSnapshot older;
+    std::thread first([&] { older = client.snapshot(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!bus.fake->aReadIsHeld() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_TRUE(bus.fake->aReadIsHeld()) << "the older listing waits on the card";
+
+    // The newer listing finds a second certificate and its key.
+    std::vector<std::uint8_t> otherBytes = kKeyBytes;
+    otherBytes.back() ^= 0x01;
+    const auto other = LibreSCRS::Agent::keyIdentityFrom(otherBytes).value();
+    bus.fake->serveASecondCertificate(otherBytes);
+    forgetTheListing(bus);
+    const auto newer = client.snapshot();
+    EXPECT_EQ(bus.fake->listings(), 2) << "the newer listing asked the agent";
+    EXPECT_EQ(certCount(newer), 2);
+
+    bus.fake->releaseTheHeldRead();
+    first.join();
+    EXPECT_EQ(certCount(older), 2) << "the older listing answers what the newer one found";
+
+    const auto kept = client.snapshot();
+    EXPECT_EQ(bus.fake->listings(), 2) << "served from what was kept";
+    EXPECT_EQ(certCount(kept), 2) << "the older listing did not overwrite the newer one";
+    const std::vector<std::uint8_t> input{0x01, 0x02};
+    EXPECT_EQ(client.signRaw(kReader0, other, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input).status, Status::Ok)
+        << "the newer listing's keys stay offered";
+}
+
+// A protection token this client does not know reads as unknown, and the PIN
+// it names is dropped: the listing is not malformed for it.
+TEST(DBusAgentClient, AnUnknownProtectionIsNotMalformed)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) {
+        f.setKeyRecordEntry("protection", sdbus::Variant{std::string{"aNewerProtection"}});
+    });
+    DBusAgentClient client;
+    EXPECT_NE(theOnlyCertificate(client.snapshot()), nullptr);
 }
 
 // A call that waits on a human (PIN prompt) must not hold the module's bus
@@ -1063,14 +1473,18 @@ namespace {
 constexpr int kHumanDelayMs = 3000;
 constexpr std::chrono::milliseconds kPromptSlotQuery{1000};
 
+// The slot query must ask the agent: one served from the cache would answer
+// at once whatever the waiting call holds.
 template <typename Call>
-std::chrono::milliseconds snapshotWhile(DBusAgentClient& client, Call call)
+std::chrono::milliseconds snapshotWhile(BusFixture& bus, DBusAgentClient& client, Call call)
 {
     std::thread waiting(call);
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the call is on the wire
+    const int listingsBefore = bus.fake->listings();
     const auto t0 = std::chrono::steady_clock::now();
     const auto snap = client.snapshot();
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    EXPECT_EQ(bus.fake->listings(), listingsBefore + 1) << "the slot query asked the agent";
     waiting.join();
     EXPECT_EQ(snap.readers.size(), 1u);
     return took;
@@ -1088,9 +1502,11 @@ TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindASignatureWaitingOnThePin)
     BusFixture bus(true, "None", slowAgent);
     DBusAgentClient client;
     ASSERT_TRUE(client.connected());
-    const auto took = snapshotWhile(client, [&] {
+    listSlots(client);
+    forgetTheListing(bus); // the slot query below asks the agent, not the cache
+    const auto took = snapshotWhile(bus, client, [&] {
         const std::vector<std::uint8_t> input{0x01, 0x02};
-        const auto r = client.signRaw(kReader0, "cert-abc", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
+        const auto r = client.signRaw(kReader0, kKey, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, input);
         EXPECT_EQ(r.status, Status::Ok);
         EXPECT_EQ(r.bytes, kCannedSig);
     });
@@ -1102,9 +1518,11 @@ TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindADecryptionWaitingOnThePin)
     BusFixture bus(true, "None", slowAgent);
     DBusAgentClient client;
     ASSERT_TRUE(client.connected());
-    const auto took = snapshotWhile(client, [&] {
+    listSlots(client);
+    forgetTheListing(bus); // the slot query below asks the agent, not the cache
+    const auto took = snapshotWhile(bus, client, [&] {
         const std::vector<std::uint8_t> ciphertext{0x05, 0x06};
-        const auto r = client.decrypt(kReader0, "cert-abc", ciphertext);
+        const auto r = client.decrypt(kReader0, kKey, ciphertext);
         EXPECT_EQ(r.status, Status::Ok);
         EXPECT_EQ(r.bytes, kCannedPlain);
     });
@@ -1116,9 +1534,11 @@ TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindAKeyAgreementWaitingOnThePin)
     BusFixture bus(true, "None", slowAgent);
     DBusAgentClient client;
     ASSERT_TRUE(client.connected());
-    const auto took = snapshotWhile(client, [&] {
+    listSlots(client);
+    forgetTheListing(bus); // the slot query below asks the agent, not the cache
+    const auto took = snapshotWhile(bus, client, [&] {
         const std::vector<std::uint8_t> peerPoint(97, 0x04);
-        const auto r = client.derive(kReader0, "cert-abc", peerPoint);
+        const auto r = client.derive(kReader0, kKey, peerPoint);
         EXPECT_EQ(r.status, Status::Ok);
         EXPECT_EQ(r.bytes, kCannedZ);
     });
@@ -1130,7 +1550,7 @@ TEST(DBusAgentClient, ASlotQueryIsNotHeldBehindALoginWaitingOnThePin)
     BusFixture bus(true, "None", slowAgent);
     DBusAgentClient client;
     ASSERT_TRUE(client.connected());
-    const auto took = snapshotWhile(client, [&] {
+    const auto took = snapshotWhile(bus, client, [&] {
         const auto r = client.login(kReader0);
         EXPECT_EQ(r.status, Status::Ok);
         EXPECT_EQ(r.idleTimeoutSecs, 600u);
@@ -1159,9 +1579,9 @@ struct InteractiveProxy
     }
     std::vector<std::uint8_t> sign(std::chrono::milliseconds deadline)
     {
-        return callInteractive<std::vector<std::uint8_t>>(
-            *proxy, sdbus::InterfaceName{kPkcs11Iface}, "SignRaw", deadline, sdbus::ObjectPath{kReader0},
-            std::string{"cert-abc"}, std::string{"rsa-pkcs"}, std::vector<std::uint8_t>{0x01});
+        return callInteractive<std::vector<std::uint8_t>>(*proxy, sdbus::InterfaceName{kPkcs11Iface}, "SignRaw",
+                                                          deadline, sdbus::ObjectPath{kReader0}, kKeyBytes,
+                                                          std::string{"rsa-pkcs"}, std::vector<std::uint8_t>{0x01});
     }
 };
 
@@ -1200,7 +1620,7 @@ TEST(InteractiveCall, ADeadlineEndsTheWaitWithTheErrorASynchronousCallGave)
         p.proxy->callMethod("SignRaw")
             .onInterface(sdbus::InterfaceName{kPkcs11Iface})
             .withTimeout(std::chrono::seconds(1))
-            .withArguments(sdbus::ObjectPath{kReader0}, std::string{"cert-abc"}, std::string{"rsa-pkcs"},
+            .withArguments(sdbus::ObjectPath{kReader0}, kKeyBytes, std::string{"rsa-pkcs"},
                            std::vector<std::uint8_t>{0x01})
             .storeResultsTo(sig);
     });

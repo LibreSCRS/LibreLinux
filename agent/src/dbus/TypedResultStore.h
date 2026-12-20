@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
 #include <LibreSCRS/Logging.h>                        // log::warn (post-seal emit-throw diagnostic)
-#include <LibreSCRS/Agent/backend/OperationChannel.h> // SignedArtifact, PhotoResult, CardReadSnapshot, CertSnapshot
+#include <LibreSCRS/Agent/backend/OperationChannel.h> // SignedArtifact, PhotoResult, CardReadSnapshot, CertificateListing
 #include <cstdint>
 #include <exception>
 #include <mutex>
@@ -39,7 +39,7 @@ struct TypedResultState
 
 // One store flavour per typed sub-interface (the ResultPayload variant arms).
 using IdentityResultState = TypedResultState<CardReadSnapshot>;
-using CertificatesResultState = TypedResultState<std::vector<CertSnapshot>>;
+using CertificatesResultState = TypedResultState<CertificateListing>;
 using PhotoResultState = TypedResultState<PhotoResult>;
 using SignResultState = TypedResultState<SignedArtifact>;
 // SignBatch1 retains the raw (possibly empty, per failed row) row bytes —

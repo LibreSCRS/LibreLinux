@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// End-to-end: agent (CardObject hosting Card1 + Credentials1) + a fake
-// CredentialManager seam + FakePrompterService on a private session bus
-// (dbus-run-session). Covers:
+// End-to-end: agent (CardObject hosting Card1 + Credentials1) over the key card
+// (KeyCardPlugin, answered from memory), a scriptable CredentialManager seam and
+// FakePrompterService on a private session bus (dbus-run-session). Covers:
 //   * introspection exposes Credentials1 on the card path;
 //   * entry gating: unknown verb / stray options key / bad pinId / missing
-//     PinManagement capability -> the exact typed D-Bus error, NO op;
+//     PinManagement capability / activateKey that is not a 32-byte key
+//     identity -> the exact typed D-Bus error, NO op;
 //   * the complementary rule: a card WITH the capability whose seam answers
 //     Unsupported yields a well-formed Unsupported *Result* (op IS created);
 //   * ListCredentials empty -> Ok empty list, and populated -> records with the
-//     exact snake_case keys + camelCase value tokens;
+//     exact snake_case keys + camelCase value tokens, protects, unblocked_by,
+//     and nothing about key activation;
 //   * the ManagePin change happy path -> Credentials1.Result outcome=ok with the
-//     pinned payload keys, before Operation1.Finished(Ok);
-//   * ActivateSigningKey happy path -> outcome=ok;
+//     pinned payload keys and the PIN's state after, before Operation1.Finished(Ok);
+//   * ActivateSigningKey and ManagePin's activateKey name the key by identity;
 //   * the mutation ops route through the Authorizer + RateLimiter (over-cap ->
 //     RateLimited BEFORE any prompt);
 //   * card removal drops the snapshot (the AgentService removal-lambda contract).
@@ -30,8 +32,9 @@
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
 #include "PrompterClient.h"
 #include "PrompterWire.h"
+#include "KeyCardPlugin.h"
 #include "TestAgentCore.h"
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
+#include <LibreSCRS/Agent/operations/LmSeams.h> // LmCredentialManager
 #include <LibreSCRS/Agent/operations/OperationLauncher.h>
 #include <LibreSCRS/Agent/operations/OperationManager.h>
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
@@ -70,6 +73,7 @@
 using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 using namespace std::chrono_literals;
+using LibreSCRS::Agent::Testing::KeyCardPlugin;
 
 namespace {
 
@@ -178,6 +182,12 @@ private:
         result.returnResults(std::string{"ok"}, sdbus::UnixFd{makeSealedMemfd("111111"), sdbus::adopt_fd},
                              sdbus::UnixFd{makeSealedMemfd("222222"), sdbus::adopt_fd}, std::string{});
     }
+    // This double shows no notice: "error", as a prompter that cannot.
+    void ShowNotice(sdbus::Result<std::string>&& result, std::string, std::map<std::string, sdbus::Variant>) override
+    {
+        result.returnResults(std::string{
+            LibreLinux::PrompterWire::replyStatusToken(LibreLinux::PrompterWire::PromptReplyStatus::Error)});
+    }
     // No window is raised here, so the startup sweep has nothing to do.
     void Reset() override {}
 
@@ -213,17 +223,22 @@ private:
     std::vector<std::string> m_cancelledIds;
 };
 
-// Scriptable CredentialManager seam (test double). Ignores the session/candidates
-// (a detached fake session) and returns the seeded results; an optional delay lets
-// the client subscribe to the Result signal before it fires.
+// Scriptable CredentialManager seam (test double). It lists what the card view
+// lists -- the production listing over the key card -- unless a test puts its
+// own entries in place; every step is counted and answered as scripted, and a
+// change the script answers Ok is also taken on the key card, so the state the
+// agent reads afterwards is the card's. An optional delay lets the client
+// subscribe to the Result signal before it fires.
 class FakeCredentialManager final : public CredentialManager
 {
 public:
-    std::vector<LibreSCRS::Plugin::PinStatusEntry> listResult;
+    std::optional<std::vector<LibreSCRS::Plugin::PinStatusEntry>> listOverride;
     LibreSCRS::Plugin::PINResult changePinResult;
+    LibreSCRS::Plugin::PINResult transportResult;
     LibreSCRS::Plugin::PINResult activateSigningKeyResult;
     std::chrono::milliseconds seamDelay{0};
     std::atomic<int> changeCalls{0};
+    std::atomic<int> transportCalls{0};
     std::atomic<int> activateCalls{0};
 
     // The two change secrets AS THEY ARRIVED at the seam, captured under the mutex
@@ -232,6 +247,7 @@ public:
     std::mutex captureMutex;
     std::string capturedOldPinValue;
     std::string capturedNewPinValue;
+    std::optional<LibreSCRS::Plugin::KeyId> capturedKeyValue;
     [[nodiscard]] std::string capturedOldPin()
     {
         const std::lock_guard<std::mutex> lock(captureMutex);
@@ -242,13 +258,23 @@ public:
         const std::lock_guard<std::mutex> lock(captureMutex);
         return capturedNewPinValue;
     }
-
-    CredentialListing list(LibreSCRS::SmartCard::CardSession&, const CandidateList&) override
+    [[nodiscard]] std::optional<LibreSCRS::Plugin::KeyId> capturedKey()
     {
-        return {listResult, listResult.empty() ? std::string{} : std::string{"fake-listing-plugin"}};
+        const std::lock_guard<std::mutex> lock(captureMutex);
+        return capturedKeyValue;
     }
-    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&, std::string_view,
-                                           const LibreSCRS::Secure::String& oldPin,
+
+    CredentialListing list(const CardView& view) override
+    {
+        auto listing = m_real.list(view);
+        if (listOverride) {
+            listing.entries = *listOverride;
+        }
+        return listing;
+    }
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session,
+                                           const LibreSCRS::Plugin::CardPlugin& plugin,
+                                           const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& oldPin,
                                            const LibreSCRS::Secure::String& newPin) override
     {
         ++changeCalls;
@@ -262,23 +288,43 @@ public:
         if (seamDelay.count() > 0) {
             std::this_thread::sleep_for(seamDelay);
         }
+        if (changePinResult.ok()) {
+            static_cast<void>(m_real.changePIN(session, plugin, pin, oldPin, newPin));
+        }
         return changePinResult;
     }
-    LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
-                                                      std::string_view, const LibreSCRS::Secure::String&,
-                                                      const LibreSCRS::Secure::String&) override
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
+                                            const LibreSCRS::Plugin::PinId&, const LibreSCRS::Plugin::PinId&,
+                                            const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
     {
         return {};
     }
-    LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+    LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
+                                                      const LibreSCRS::Plugin::CardPlugin&,
+                                                      const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
+                                                      const LibreSCRS::Secure::String&) override
+    {
+        ++transportCalls;
+        return transportResult;
+    }
+    LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
+                                                    const LibreSCRS::Plugin::CardPlugin&,
+                                                    const LibreSCRS::Plugin::KeyId& key,
                                                     const LibreSCRS::Secure::String&) override
     {
         ++activateCalls;
+        {
+            const std::lock_guard<std::mutex> lock(captureMutex);
+            capturedKeyValue = key;
+        }
         if (seamDelay.count() > 0) {
             std::this_thread::sleep_for(seamDelay);
         }
         return activateSigningKeyResult;
     }
+
+private:
+    LmCredentialManager m_real;
 };
 
 // Fail-closed authorizer double: rejects every action, so a test can pin that
@@ -330,9 +376,19 @@ SessionFactory fakeSessionFactory()
     };
 }
 
+// The wire id of the key card's PIN, and of the code that unblocks it.
+std::string pinWireId()
+{
+    return pinIdText(KeyCardPlugin::pinId()).value_or("");
+}
+std::string unblockingCodeWireId()
+{
+    return pinIdText(KeyCardPlugin::unblockingCodeId()).value_or("");
+}
+
 // A hand-built listing record (bypasses the list flow) to seed the snapshot cache
-// for the ManagePin / ActivateSigningKey entry-resolution tests.
-CredentialRecord makeRecord(std::string id, std::string kind, bool canChange, bool keyActivatable)
+// for the entry-validation tests, which judge the request before the card.
+CredentialRecord makeRecord(std::string id, std::string kind, bool canChange)
 {
     CredentialRecord r;
     r.id = std::move(id);
@@ -342,7 +398,6 @@ CredentialRecord makeRecord(std::string id, std::string kind, bool canChange, bo
     r.minLength = 4;
     r.maxLength = 8;
     r.canChange = canChange;
-    r.keyActivatable = keyActivatable;
     return r;
 }
 
@@ -351,7 +406,8 @@ CredentialRecord makeRecord(std::string id, std::string kind, bool canChange, bo
 // and a dedicated prompter-client connection the worker pumps inline for its
 // blocking RequestSecrets), a client connection, the agent core over the
 // prompter client and the authorizer the test asks for, and the CardObject
-// launching through a launcher whose credential seam is the fake.
+// launching through a launcher whose credential seam is the fake. The card in
+// the reader is the key card, answered from memory.
 struct Harness
 {
     std::shared_ptr<sdbus::IConnection> agentBus;
@@ -363,7 +419,8 @@ struct Harness
     AllowAllAuthorizer authorizer;
     DenyAllAuthorizer denyAuthorizer;
     HoldingAuthorizer holdingAuthorizer;
-    Testing::NoCandidates resolver;
+    std::shared_ptr<KeyCardPlugin> plugin;
+    std::optional<Testing::OnePluginResolver> resolver;
     std::optional<AgentCore> core;
     std::optional<OperationLauncher> launcher;
     std::unique_ptr<CardObject> card;
@@ -371,8 +428,10 @@ struct Harness
     std::string agentName;
 
     Harness(const std::string& suffix, std::uint32_t capabilities, bool denyMutations = false,
-            bool holdAuthorization = false)
+            bool holdAuthorization = false, KeyCardPlugin::State cardState = {})
     {
+        plugin = std::make_shared<KeyCardPlugin>(Testing::mintRsaCertificate("Credentials"), cardState);
+        resolver.emplace(plugin);
         agentName = "org.librescrs.Agent.Test.Cred." + suffix;
         const std::string prompterName = "org.librescrs.Prompter1.Test.Cred." + suffix;
         agentBus = sdbus::createSessionBusConnection();
@@ -387,7 +446,7 @@ struct Harness
                                 : holdAuthorization ? static_cast<Authorizer&>(holdingAuthorizer)
                                                     : static_cast<Authorizer&>(authorizer);
         const auto dir = Testing::testCoreDir("cred-" + suffix);
-        core.emplace(resolver, authority, std::make_shared<PrompterClient>(prompterName, kPrompterObject),
+        core.emplace(*resolver, authority, std::make_shared<PrompterClient>(prompterName, kPrompterObject),
                      dir / "agent.conf", dir / "cache", Testing::noReaderCard(), Testing::noCardKey());
         core->operationManager().setSessionFactoryForTest(fakeSessionFactory());
         auto seams = Testing::unusedSeams();
@@ -425,6 +484,10 @@ struct Harness
     [[nodiscard]] std::unique_ptr<sdbus::IProxy> opProxy(const sdbus::ObjectPath& op) const
     {
         return sdbus::createProxy(*client, sdbus::ServiceName{agentName}, op);
+    }
+    [[nodiscard]] std::vector<std::uint8_t> keyIdentity() const
+    {
+        return plugin->keyIdentityBytes();
     }
 };
 
@@ -475,6 +538,44 @@ sdbus::ObjectPath callManagePin(sdbus::IProxy& card, const std::string& pinId, c
     return op;
 }
 
+sdbus::ObjectPath callActivateSigningKey(sdbus::IProxy& card, const std::vector<std::uint8_t>& keyIdentity)
+{
+    sdbus::ObjectPath op;
+    card.callMethod("ActivateSigningKey")
+        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
+        .withArguments(keyIdentity)
+        .storeResultsTo(op);
+    return op;
+}
+
+// Runs ListCredentials to completion, as a client does before it names a PIN:
+// the records it answers, or nullopt if it did not end Ok.
+std::optional<RecordsWire> listCredentials(const Harness& h)
+{
+    auto card = h.cardProxy();
+    sdbus::ObjectPath opPath;
+    card->callMethod("ListCredentials")
+        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
+        .storeResultsTo(opPath);
+    auto op = h.opProxy(opPath);
+    if (waitCompleted(*op) != 0) {
+        return std::nullopt;
+    }
+    return getResult(*op).second;
+}
+
+// The record of @p records whose id is @p id; nullptr if there is none.
+const std::map<std::string, sdbus::Variant>* recordNamed(const RecordsWire& records, const std::string& id)
+{
+    for (const auto& record : records) {
+        const auto it = record.find("id");
+        if (it != record.end() && it->second.get<std::string>() == id) {
+            return &record;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 TEST(CredentialsDbus, IntrospectionExposesCredentials1OnCardPath)
@@ -494,11 +595,11 @@ TEST(CredentialsDbus, IntrospectionExposesCredentials1OnCardPath)
 TEST(CredentialsDbus, ManagePinUnknownVerbRejectedAtEntry)
 {
     Harness h("BadVerb", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     auto card = h.cardProxy();
     try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "frobnicate", {}));
+        static_cast<void>(callManagePin(*card, pinWireId(), "frobnicate", {}));
         FAIL() << "unknown verb must be rejected at entry (no Operation)";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
@@ -508,13 +609,13 @@ TEST(CredentialsDbus, ManagePinUnknownVerbRejectedAtEntry)
 TEST(CredentialsDbus, ManagePinStrayOptionsKeyRejectedAtEntry)
 {
     Harness h("StrayOption", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     auto card = h.cardProxy();
     std::map<std::string, sdbus::Variant> options;
     options.emplace("nonsenseKey", sdbus::Variant{true});
     try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "change", options));
+        static_cast<void>(callManagePin(*card, pinWireId(), "change", options));
         FAIL() << "undefined options key must be rejected at entry (no Operation)";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
@@ -527,16 +628,16 @@ TEST(CredentialsDbus, ManagePinBadPinIdRejectedAtEntry)
     // No snapshot yet (client never listed) -> UnknownCredential.
     auto card = h.cardProxy();
     try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "change", {}));
+        static_cast<void>(callManagePin(*card, pinWireId(), "change", {}));
         FAIL() << "a pinId with no snapshot must be rejected at entry";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{"org.librescrs.Agent.Error.UnknownCredential"});
     }
     // Snapshot present but the id is absent -> still UnknownCredential.
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     try {
-        static_cast<void>(callManagePin(*card, "sign:0xFF", "change", {}));
+        static_cast<void>(callManagePin(*card, "0xff", "change", {}));
         FAIL() << "an unlisted pinId must be rejected at entry";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{"org.librescrs.Agent.Error.UnknownCredential"});
@@ -546,14 +647,16 @@ TEST(CredentialsDbus, ManagePinBadPinIdRejectedAtEntry)
 TEST(CredentialsDbus, MissingCapabilityRejectedAtEntry)
 {
     Harness h("NoCap", 0u); // capabilities = 0: no PinManagement bit
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     auto card = h.cardProxy();
     for (const char* method : {"ManagePin", "ActivateSigningKey", "ListCredentials"}) {
         try {
             sdbus::ObjectPath op;
             if (std::string{method} == "ManagePin") {
-                op = callManagePin(*card, "user:0x01", "change", {});
+                op = callManagePin(*card, pinWireId(), "change", {});
+            } else if (std::string{method} == "ActivateSigningKey") {
+                op = callActivateSigningKey(*card, h.keyIdentity());
             } else {
                 card->callMethod(method)
                     .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
@@ -570,14 +673,13 @@ TEST(CredentialsDbus, MissingCapabilityRejectedAtEntry)
 TEST(CredentialsDbus, ManagePinChangeHappyPathEmitsOkResultBeforeFinished)
 {
     Harness h("ChangeOk", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    ASSERT_TRUE(listCredentials(h));
     h.credMgr.changePinResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
     h.credMgr.changePinResult.retriesLeft = 3;
     h.credMgr.seamDelay = 250ms; // let the client subscribe before Result fires
 
     auto card = h.cardProxy();
-    const auto opPath = callManagePin(*card, "user:0x01", "change", {});
+    const auto opPath = callManagePin(*card, pinWireId(), "change", {});
     ASSERT_FALSE(std::string{opPath}.empty());
 
     std::atomic<bool> sawResult{false};
@@ -615,17 +717,38 @@ TEST(CredentialsDbus, ManagePinChangeHappyPathEmitsOkResultBeforeFinished)
     EXPECT_EQ(result.at("retries_left").get<int>(), 3);
 }
 
+// After a step the card took, the result says the state the card reads in
+// now: a PIN the card wanted changed is in use once it is changed.
+TEST(CredentialsDbus, ResultCarriesPinStateAfter)
+{
+    Harness h("StateAfter", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.pinState = LibreSCRS::Plugin::PinState::NeedsChange});
+    const auto listed = listCredentials(h);
+    ASSERT_TRUE(listed);
+    const auto* before = recordNamed(*listed, pinWireId());
+    ASSERT_NE(before, nullptr);
+    ASSERT_EQ(before->at("state").get<std::string>(), "needsChange");
+    h.credMgr.changePinResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
+
+    auto card = h.cardProxy();
+    auto op = h.opProxy(callManagePin(*card, pinWireId(), "change", {}));
+    ASSERT_EQ(waitCompleted(*op), 0);
+    const auto [result, records] = getResult(*op);
+    EXPECT_EQ(result.at("outcome").get<std::string>(), "ok");
+    ASSERT_TRUE(result.count("pin_state_after")) << "the card was read after the step";
+    EXPECT_EQ(result.at("pin_state_after").get<std::string>(), "operational");
+}
+
 TEST(CredentialsDbus, ManagePinChangeUnsupportedSeamYieldsUnsupportedResult)
 {
     // Capability present but the seam advertises nothing -> the Operation IS
     // created and the Result carries outcome=unsupported (NOT an entry error).
     Harness h("ChangeUnsupported", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x02", "user", false, false)}});
+    ASSERT_TRUE(listCredentials(h));
     h.credMgr.changePinResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported;
 
     auto card = h.cardProxy();
-    const auto opPath = callManagePin(*card, "user:0x02", "change", {});
+    const auto opPath = callManagePin(*card, pinWireId(), "change", {});
     ASSERT_FALSE(std::string{opPath}.empty()) << "the op IS created (not gated at entry)";
 
     auto op = h.opProxy(opPath);
@@ -633,41 +756,21 @@ TEST(CredentialsDbus, ManagePinChangeUnsupportedSeamYieldsUnsupportedResult)
     const auto [result, records] = getResult(*op);
     ASSERT_TRUE(result.count("outcome"));
     EXPECT_EQ(result.at("outcome").get<std::string>(), "unsupported");
+    EXPECT_FALSE(result.count("pin_state_after")) << "a step the card was not asked for leaves no state after";
 }
 
 TEST(CredentialsDbus, ListCredentialsEmptyReturnsOkEmptyList)
 {
     Harness h("ListEmpty", kPinMgmtBit);
-    h.credMgr.listResult.clear(); // card advertises the capability but exposes nothing
-    auto card = h.cardProxy();
-    sdbus::ObjectPath opPath;
-    card->callMethod("ListCredentials")
-        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
-        .storeResultsTo(opPath);
-    ASSERT_FALSE(std::string{opPath}.empty());
-
-    auto op = h.opProxy(opPath);
-    ASSERT_EQ(waitCompleted(*op), 0) << "an empty listing is a valid Ok result";
-    const auto [result, records] = getResult(*op);
-    EXPECT_TRUE(records.empty());
-    ASSERT_TRUE(result.count("outcome"));
-    EXPECT_EQ(result.at("outcome").get<std::string>(), "ok");
+    h.credMgr.listOverride.emplace(); // card advertises the capability but exposes nothing
+    const auto records = listCredentials(h);
+    ASSERT_TRUE(records) << "an empty listing is a valid Ok result";
+    EXPECT_TRUE(records->empty());
 }
 
 TEST(CredentialsDbus, ListCredentialsReturnsRecordsWithWireKeys)
 {
     Harness h("ListRecords", kPinMgmtBit);
-    LibreSCRS::Plugin::PinStatusEntry entry;
-    entry.label = "user-pin";
-    entry.reference = 0x01;
-    entry.kind = LibreSCRS::Plugin::PinKind::UserPin;
-    entry.state = LibreSCRS::Plugin::PinState::Operational;
-    entry.canChange = true;
-    entry.minLength = 4;
-    entry.maxLength = 8;
-    entry.retriesLeft = 3;
-    entry.retriesMax = 3;
-    h.credMgr.listResult = {entry};
 
     auto card = h.cardProxy();
     sdbus::ObjectPath opPath;
@@ -684,10 +787,10 @@ TEST(CredentialsDbus, ListCredentialsReturnsRecordsWithWireKeys)
     const auto& rec = records.front();
     // Exact snake_case keys + camelCase value tokens.
     ASSERT_TRUE(rec.count("id"));
-    EXPECT_EQ(rec.at("id").get<std::string>(), "user:0x01");
-    EXPECT_EQ(rec.at("kind").get<std::string>(), "user");
+    EXPECT_EQ(rec.at("id").get<std::string>(), pinWireId());
+    EXPECT_EQ(rec.at("kind").get<std::string>(), "sign");
     EXPECT_EQ(rec.at("state").get<std::string>(), "operational");
-    EXPECT_EQ(rec.at("label").get<std::string>(), "user-pin");
+    EXPECT_EQ(rec.at("label").get<std::string>(), "Signing PIN");
     ASSERT_TRUE(rec.count("can_change"));
     EXPECT_TRUE(rec.at("can_change").get<bool>());
     ASSERT_TRUE(rec.count("retries_left"));
@@ -697,26 +800,149 @@ TEST(CredentialsDbus, ListCredentialsReturnsRecordsWithWireKeys)
     const auto cached = h.core->credentialSnapshotCache().get(kCardPath);
     ASSERT_TRUE(cached);
     ASSERT_EQ(cached->records.size(), 1u);
-    EXPECT_EQ(cached->records.front().id, "user:0x01");
+    EXPECT_EQ(cached->records.front().id, pinWireId());
 }
 
-TEST(CredentialsDbus, ActivateSigningKeyHappyPathReportsOk)
+// A record names the keys its PIN protects, by identity, and the PIN that
+// unblocks it -- only when there is one.
+TEST(CredentialsDbus, RecordCarriesProtectsAndUnblockedBy)
 {
-    Harness h("ActivateOk", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("sign:0x92", "sign", false, true)}});
+    Harness h("Protects", kPinMgmtBit, false, false, KeyCardPlugin::State{.withUnblockingCode = true});
+    const auto records = listCredentials(h);
+    ASSERT_TRUE(records);
+    ASSERT_EQ(records->size(), 2u);
+
+    const auto* pin = recordNamed(*records, pinWireId());
+    ASSERT_NE(pin, nullptr);
+    ASSERT_TRUE(pin->count("protects"));
+    EXPECT_EQ(pin->at("protects").get<std::vector<std::vector<std::uint8_t>>>(),
+              std::vector<std::vector<std::uint8_t>>{h.keyIdentity()});
+    ASSERT_TRUE(pin->count("unblocked_by"));
+    EXPECT_EQ(pin->at("unblocked_by").get<std::string>(), unblockingCodeWireId());
+
+    const auto* code = recordNamed(*records, unblockingCodeWireId());
+    ASSERT_NE(code, nullptr);
+    ASSERT_TRUE(code->count("protects")) << "protects is always present, empty for a PIN that guards no key";
+    EXPECT_TRUE(code->at("protects").get<std::vector<std::vector<std::uint8_t>>>().empty());
+    EXPECT_FALSE(code->count("unblocked_by")) << "nothing unblocks the unblocking code";
+}
+
+// What a key waits for is the key's to say, in the certificate read's key
+// records; a PIN record carries nothing about key activation.
+TEST(CredentialsDbus, RecordHasNoKeyActivationKeys)
+{
+    Harness h("NoKeyActivation", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.keyActivationPending = true, .keyActivatable = true});
+    const auto records = listCredentials(h);
+    ASSERT_TRUE(records);
+    ASSERT_FALSE(records->empty());
+    for (const auto& record : *records) {
+        for (const auto& [key, value] : record) {
+            EXPECT_FALSE(key.starts_with("key_activation")) << "a PIN record carries " << key;
+        }
+    }
+}
+
+// ManagePin's activateKey names the key to activate with the new PIN by its
+// identity: the transport PIN is replaced, then that key -- the one the client
+// named -- is activated.
+TEST(CredentialsDbus, ManagePinActivateKeyAsBytes)
+{
+    Harness h("ActivateKeyBytes", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.pinState = LibreSCRS::Plugin::PinState::Transport,
+                                   .pinActivatable = true,
+                                   .keyActivationPending = true,
+                                   .keyActivatable = true});
+    ASSERT_TRUE(listCredentials(h));
+    h.credMgr.transportResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
     h.credMgr.activateSigningKeyResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
 
     auto card = h.cardProxy();
-    sdbus::ObjectPath opPath;
-    card->callMethod("ActivateSigningKey")
-        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
-        .storeResultsTo(opPath);
+    std::map<std::string, sdbus::Variant> options;
+    options.emplace("activateKey", sdbus::Variant{h.keyIdentity()});
+    auto op = h.opProxy(callManagePin(*card, pinWireId(), "activate_pin", options));
+    ASSERT_EQ(waitCompleted(*op), 0);
+    const auto [result, records] = getResult(*op);
+    EXPECT_EQ(result.at("outcome").get<std::string>(), "ok");
+    EXPECT_EQ(h.credMgr.transportCalls.load(), 1);
+    EXPECT_EQ(h.credMgr.activateCalls.load(), 1);
+    EXPECT_EQ(h.credMgr.capturedKey(), std::optional{h.plugin->keyId()});
+}
+
+// activateKey is a key identity, never a flag: a bool -- what it used to be --
+// or any other type is refused at entry, before an operation exists, rather
+// than coerced into a step the client did not ask for.
+TEST(CredentialsDbus, ManagePinActivateKeyBoolIsInvalidRequest)
+{
+    Harness h("ActivateKeyBool", kPinMgmtBit);
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
+    auto card = h.cardProxy();
+    for (auto value : {sdbus::Variant{true}, sdbus::Variant{std::string{"true"}}}) {
+        std::map<std::string, sdbus::Variant> options;
+        options.emplace("activateKey", value);
+        try {
+            static_cast<void>(callManagePin(*card, pinWireId(), "activate_pin", options));
+            ADD_FAILURE() << "a mistyped activateKey must be rejected at entry (no Operation)";
+        } catch (const sdbus::Error& e) {
+            EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
+        }
+    }
+    EXPECT_EQ(h.credMgr.transportCalls.load(), 0);
+}
+
+// A key identity is 32 bytes; one of any other length names no key and is
+// refused at entry, on ManagePin and on ActivateSigningKey alike.
+TEST(CredentialsDbus, ActivateKeyOfWrongLengthIsInvalidRequest)
+{
+    Harness h("ActivateKeyLength", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.pinState = LibreSCRS::Plugin::PinState::Transport,
+                                   .pinActivatable = true,
+                                   .keyActivationPending = true,
+                                   .keyActivatable = true});
+    ASSERT_TRUE(listCredentials(h));
+    auto card = h.cardProxy();
+    auto shorter = h.keyIdentity();
+    shorter.pop_back();
+    auto longer = h.keyIdentity();
+    longer.push_back(0x00);
+    for (const auto& key : {shorter, longer}) {
+        std::map<std::string, sdbus::Variant> options;
+        options.emplace("activateKey", sdbus::Variant{key});
+        try {
+            static_cast<void>(callManagePin(*card, pinWireId(), "activate_pin", options));
+            ADD_FAILURE() << "ManagePin with a " << key.size() << "-byte key must be refused at entry";
+        } catch (const sdbus::Error& e) {
+            EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
+        }
+        try {
+            static_cast<void>(callActivateSigningKey(*card, key));
+            ADD_FAILURE() << "ActivateSigningKey with a " << key.size() << "-byte key must be refused at entry";
+        } catch (const sdbus::Error& e) {
+            EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
+        }
+    }
+    EXPECT_EQ(h.credMgr.transportCalls.load(), 0);
+    EXPECT_EQ(h.credMgr.activateCalls.load(), 0);
+}
+
+// ActivateSigningKey names the key by identity, and the card is asked to
+// activate exactly that key.
+TEST(CredentialsDbus, ActivateSigningKeyTakesKeyIdentity)
+{
+    Harness h("ActivateOk", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.keyActivationPending = true, .keyActivatable = true});
+    ASSERT_TRUE(listCredentials(h)) << "a client lists the card before it names a key";
+    h.credMgr.activateSigningKeyResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
+
+    auto card = h.cardProxy();
+    const auto opPath = callActivateSigningKey(*card, h.keyIdentity());
     ASSERT_FALSE(std::string{opPath}.empty());
 
     auto op = h.opProxy(opPath);
     ASSERT_EQ(waitCompleted(*op), 0);
     EXPECT_EQ(h.credMgr.activateCalls.load(), 1);
+    EXPECT_EQ(h.credMgr.capturedKey(), std::optional{h.plugin->keyId()});
     const auto [result, records] = getResult(*op);
     EXPECT_EQ(result.at("outcome").get<std::string>(), "ok");
 }
@@ -726,17 +952,14 @@ TEST(CredentialsDbus, ActivateSigningKeyHappyPathReportsOk)
 // never asked to activate anything.
 TEST(CredentialsDbus, CancelWhileThePinWindowStandsClosesItAndEndsTheOp)
 {
-    Harness h("CancelAtPrompt", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("sign:0x92", "sign", false, true)}});
+    Harness h("CancelAtPrompt", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.keyActivationPending = true, .keyActivatable = true});
+    ASSERT_TRUE(listCredentials(h)) << "a client lists the card before it names a key";
     h.credMgr.activateSigningKeyResult.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
     h.prompterHost->holdPinWindow();
 
     auto card = h.cardProxy();
-    sdbus::ObjectPath opPath;
-    card->callMethod("ActivateSigningKey")
-        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
-        .storeResultsTo(opPath);
+    const auto opPath = callActivateSigningKey(*card, h.keyIdentity());
     ASSERT_FALSE(std::string{opPath}.empty());
 
     const auto promptId = h.prompterHost->waitForHeldWindow(3s);
@@ -762,16 +985,13 @@ TEST(CredentialsDbus, CancelWhileThePinWindowStandsClosesItAndEndsTheOp)
 
 TEST(CredentialsDbus, ActivateSigningKeyNotActivatableIsUnsupportedNotEntryError)
 {
-    // Card WITH the bit but no activatable key in the listing -> op created,
+    // Card WITH the bit but the key cannot be activated -> op created,
     // Result outcome=unsupported, seam never driven (capability short-circuit).
-    Harness h("ActivateUnsupported", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("sign:0x92", "sign", false, false)}});
+    Harness h("ActivateUnsupported", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.keyActivationPending = true, .keyActivatable = false});
+    ASSERT_TRUE(listCredentials(h)) << "a client lists the card before it names a key";
     auto card = h.cardProxy();
-    sdbus::ObjectPath opPath;
-    card->callMethod("ActivateSigningKey")
-        .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
-        .storeResultsTo(opPath);
+    const auto opPath = callActivateSigningKey(*card, h.keyIdentity());
     ASSERT_FALSE(std::string{opPath}.empty());
     auto op = h.opProxy(opPath);
     ASSERT_GE(waitCompleted(*op), 0);
@@ -792,10 +1012,7 @@ TEST(CredentialsDbus, MutationRateLimitedBeforePrompt)
     }
     auto card = h.cardProxy();
     try {
-        sdbus::ObjectPath op;
-        card->callMethod("ActivateSigningKey")
-            .onInterface(sdbus::InterfaceName{"org.librescrs.Agent.Credentials1"})
-            .storeResultsTo(op);
+        static_cast<void>(callActivateSigningKey(*card, h.keyIdentity()));
         FAIL() << "an over-cap caller must be rejected with RateLimited before any prompt";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrRateLimited});
@@ -814,7 +1031,7 @@ TEST(CredentialsDbus, ManagePinUnauthorizedBeforeValidation)
     // UnknownCredential — NotAuthorized proves the gate fired first.
     auto card = h.cardProxy();
     try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "frobnicate", {}));
+        static_cast<void>(callManagePin(*card, pinWireId(), "frobnicate", {}));
         FAIL() << "an unauthorized caller must be rejected before validation";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrNotAuthorized});
@@ -827,12 +1044,12 @@ TEST(CredentialsDbus, ManagePinUnauthorizedBeforeValidation)
 TEST(CredentialsDbus, ACardPulledWhileTheAuthorityDecidesChangesNothing)
 {
     Harness h("PulledMidAuth", kPinMgmtBit, /*denyMutations=*/false, /*holdAuthorization=*/true);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    h.core->credentialSnapshotCache().put(kCardPath,
+                                          CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     auto card = h.cardProxy();
     auto pending = std::async(std::launch::async, [&card]() -> std::pair<std::string, std::string> {
         try {
-            static_cast<void>(callManagePin(*card, "user:0x01", "change", {}));
+            static_cast<void>(callManagePin(*card, pinWireId(), "change", {}));
             return {};
         } catch (const sdbus::Error& e) {
             return {e.getName(), e.getMessage()};
@@ -858,7 +1075,7 @@ TEST(CredentialsDbus, AQuestionTheAuthorizerDropsIsStillAnswered)
     const auto start = std::chrono::steady_clock::now();
     auto pending = std::async(std::launch::async, [&card]() -> std::string {
         try {
-            static_cast<void>(callManagePin(*card, "user:0x01", "change", {}));
+            static_cast<void>(callManagePin(*card, pinWireId(), "change", {}));
             return {};
         } catch (const sdbus::Error& e) {
             return e.getName();
@@ -884,47 +1101,35 @@ TEST(CredentialsDbus, ManagePinRateLimitedBeforeValidation)
     }
     auto card = h.cardProxy();
     try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "frobnicate", {}));
+        static_cast<void>(callManagePin(*card, pinWireId(), "frobnicate", {}));
         FAIL() << "an over-cap caller must be rejected before validation";
     } catch (const sdbus::Error& e) {
         EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrRateLimited});
     }
 }
 
-// A DEFINED options key carrying the WRONG variant type must be an
-// InvalidRequest entry error — silently coercing a mistyped activateKey to
-// false would run a different mutation than the client asked for.
-TEST(CredentialsDbus, ManagePinMistypedActivateKeyRejectedAtEntry)
+// A label names nothing: two records with one label and distinct ids are two
+// PINs, and each is addressed by its id. Neither is refused at entry.
+TEST(CredentialsDbus, TwoRecordsWithOneLabelAreBothAcceptedAtEntry)
 {
-    Harness h("MistypedOption", kPinMgmtBit);
-    h.core->credentialSnapshotCache().put(
-        kCardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
-    auto card = h.cardProxy();
-    std::map<std::string, sdbus::Variant> options;
-    options.emplace("activateKey", sdbus::Variant{std::string{"true"}}); // string, not bool
-    try {
-        static_cast<void>(callManagePin(*card, "user:0x01", "activate_pin", options));
-        FAIL() << "a mistyped defined options key must be rejected at entry (no Operation)";
-    } catch (const sdbus::Error& e) {
-        EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
-    }
-}
-
-// Two same-label records (distinct disambiguated ids): the mutation would make
-// the seam guess which PIN the label addresses, so entry validation answers
-// InvalidRequest (EntryError::AmbiguousCredential's wire mapping).
-TEST(CredentialsDbus, ManagePinAmbiguousLabelRejectedAtEntry)
-{
-    Harness h("AmbiguousLabel", kPinMgmtBit);
-    auto first = makeRecord("user:0x01:0", "user", true, false);
-    auto second = makeRecord("user:0x01:1", "user", true, false); // same "test-pin" label
+    Harness h("SameLabel", kPinMgmtBit);
+    const auto first = makeRecord(pinWireId(), "sign", true);
+    const auto second = makeRecord(unblockingCodeWireId(), "sign", true); // the same "test-pin" label
+    ASSERT_EQ(first.label, second.label);
+    ASSERT_NE(first.id, second.id);
     h.core->credentialSnapshotCache().put(kCardPath, CredentialSnapshot{.records = {first, second}});
     auto card = h.cardProxy();
-    try {
-        static_cast<void>(callManagePin(*card, "user:0x01:0", "change", {}));
-        FAIL() << "a non-unique label must be rejected at entry (no Operation)";
-    } catch (const sdbus::Error& e) {
-        EXPECT_EQ(e.getName(), std::string{LibreLinux::AgentWire::kErrInvalidRequest});
+    for (const auto& id : {first.id, second.id}) {
+        sdbus::ObjectPath opPath;
+        try {
+            opPath = callManagePin(*card, id, "change", {});
+        } catch (const sdbus::Error& e) {
+            ADD_FAILURE() << id << " was refused at entry: " << e.getName();
+            continue;
+        }
+        EXPECT_TRUE(std::string{opPath}.starts_with("/org/librescrs/Agent/op/")) << id;
+        auto op = h.opProxy(opPath);
+        EXPECT_GE(waitCompleted(*op), 0) << id; // let it end before the harness goes
     }
 }
 
@@ -940,7 +1145,7 @@ TEST(CredentialsDbus, CardRemovalDropsSnapshot)
     CardReadCache readCache;
     CredentialSnapshotCache snapshotCache;
     const std::string cardPath = kCardPath;
-    snapshotCache.put(cardPath, CredentialSnapshot{.records = {makeRecord("user:0x01", "user", true, false)}});
+    snapshotCache.put(cardPath, CredentialSnapshot{.records = {makeRecord(pinWireId(), "sign", true)}});
     ASSERT_TRUE(snapshotCache.get(cardPath).has_value());
 
     // The exact production removal-invalidation code (not a re-implementation).

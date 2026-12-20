@@ -135,9 +135,11 @@ class Certificates1_adaptor;
 } // namespace org::librescrs::Agent::Operation
 
 namespace LibreSCRS::Agent {
-struct CardReadSnapshot; // full type in CardReadSnapshot.h
-struct CertSnapshot;     // full type in CertSnapshot.h
-struct GroupSnapshot;    // full type in CardReadSnapshot.h
+struct CardReadSnapshot;   // full type in CardReadSnapshot.h
+struct CertSnapshot;       // full type in CertSnapshot.h
+struct CertificateListing; // full type in KeyRecord.h
+struct KeyRecord;          // full type in KeyRecord.h
+struct GroupSnapshot;      // full type in CardReadSnapshot.h
 } // namespace LibreSCRS::Agent
 
 namespace LibreSCRS::Agent::Operations {
@@ -151,15 +153,20 @@ using Identity1Wire =
 // exactly Identity1Wire's mapped_type (the value half of one outer-map
 // entry) named on its own for the Group signal's signature.
 using Identity1GroupFieldsWire = Identity1Wire::mapped_type;
-// Certificates1: a(sba{sa{s(ssv)}}uasasubaysub) — the (ssv) field tuple deliberately
-// drops Identity1's type string (the frozen field-key namespace carries it).
-// The last four members are the key facts: keyId, keyType, keyBits, canDerive.
+// Certificates1: a(sba{sa{s(ssv)}}uasasubaysubsay) plus aa{sv} — the (ssv) field
+// tuple deliberately drops Identity1's type string (the frozen field-key
+// namespace carries it). After the fields come the key facts keyId, keyType,
+// keyBits, canDerive, then how the certificate is tied to a key (pairing) and
+// the key it offers (keyIdentity, empty when it names none). The second
+// argument is one key record per key the card describes.
 using Certificates1FieldTuple = sdbus::Struct<std::string, std::string, sdbus::Variant>;
 using Certificates1FieldMap = std::map<std::string, std::map<std::string, Certificates1FieldTuple>>;
-using Certificates1CertTuple = sdbus::Struct<std::string, bool, Certificates1FieldMap, std::uint32_t,
-                                             std::vector<std::string>, std::vector<std::string>, std::uint32_t, bool,
-                                             std::vector<std::uint8_t>, std::string, std::uint32_t, bool>;
+using Certificates1CertTuple =
+    sdbus::Struct<std::string, bool, Certificates1FieldMap, std::uint32_t, std::vector<std::string>,
+                  std::vector<std::string>, std::uint32_t, bool, std::vector<std::uint8_t>, std::string, std::uint32_t,
+                  bool, std::string, std::vector<std::uint8_t>>;
 using Certificates1Wire = std::vector<Certificates1CertTuple>;
+using Certificates1KeysWire = std::vector<std::map<std::string, sdbus::Variant>>;
 
 // Marshal an agent-side snapshot into the frozen wire shape. Shared by the
 // Result signal emit and the GetResult recovery reply so the two can never
@@ -167,6 +174,7 @@ using Certificates1Wire = std::vector<Certificates1CertTuple>;
 // try blocks; a GetResult lets sdbus-c++ map the throw to an error reply.
 [[nodiscard]] Identity1Wire buildIdentity1Wire(const LibreSCRS::Agent::CardReadSnapshot& snapshot);
 [[nodiscard]] Certificates1Wire buildCertificates1Wire(const std::vector<LibreSCRS::Agent::CertSnapshot>& certs);
+[[nodiscard]] Certificates1KeysWire buildCertificates1KeysWire(const std::vector<LibreSCRS::Agent::KeyRecord>& keys);
 // One group's field map — shared by buildIdentity1Wire's per-group loop and
 // emitIdentity1Group below so the two encodings of this cell shape can never
 // drift apart.
@@ -180,10 +188,10 @@ void emitIdentity1Result(org::librescrs::Agent::Operation::Identity1_adaptor& su
 void emitIdentity1Group(org::librescrs::Agent::Operation::Identity1_adaptor& sub,
                         const LibreSCRS::Agent::GroupSnapshot& group) noexcept;
 
-// Marshals the parsed certificate list into the Certificates1.Result (ssv)
-// field-group wire shape. Emitted BEFORE Operation1.Finished.
+// Marshals the parsed certificates and the card's keys into the
+// Certificates1.Result wire shape. Emitted BEFORE Operation1.Finished.
 void emitCertificates1Result(org::librescrs::Agent::Operation::Certificates1_adaptor& sub,
-                             const std::vector<LibreSCRS::Agent::CertSnapshot>& certs) noexcept;
+                             const LibreSCRS::Agent::CertificateListing& listing) noexcept;
 
 // Takes the wire map BY VALUE. The caller adopts each raw fd into a
 // sdbus::UnixFd before constructing this map, so any std::bad_alloc the

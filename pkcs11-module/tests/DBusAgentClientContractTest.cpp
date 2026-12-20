@@ -92,6 +92,10 @@ struct BusContractTraits
     {
         return F::kCertId;
     }
+    static LibreSCRS::Agent::KeyIdentityBytes keyIdentity()
+    {
+        return LibreSCRS::Agent::keyIdentityFrom(F::kKeyIdentity).value();
+    }
     // The double's Reader1.Name.
     static std::string readerName()
     {
@@ -142,7 +146,7 @@ struct BusContractTraits
         return make([](F::FakeAgent& fake) { fake.setAlwaysAuthenticate(true); });
     }
 
-    // The double answers the agent's question about RSA-PSS with its one certificate.
+    // The double's record of its one key says the agent signs RSA-PSS with it.
     static std::unique_ptr<Harness> servingRsaPssCert()
     {
         return make([](F::FakeAgent& fake) { fake.serveRsaPssKey(); });
@@ -238,6 +242,9 @@ private:
                 script(fake);
         });
         h->impl = std::make_unique<P::DBusAgentClient>();
+        // A module lists the slots before it touches a key: the listing is
+        // where this client learns which keys the certificates offer.
+        static_cast<void>(h->impl->snapshot());
         return h;
     }
 };
@@ -259,7 +266,7 @@ TEST(DBusAgentClientWire, AnEcdsaSignArrivesWithItsMechanismToken)
 {
     auto harness = BusContractTraits::servingEcCert();
     const std::vector<std::uint8_t> digest(32, 0x5A);
-    const auto r = harness->client().signRaw(BusContractTraits::reader(), BusContractTraits::certId(),
+    const auto r = harness->client().signRaw(BusContractTraits::reader(), BusContractTraits::keyIdentity(),
                                              LibreSCRS::Agent::Mechanism::EcdsaSign, digest);
     ASSERT_EQ(r.status, P::Status::Ok);
     EXPECT_EQ(harness->bus->fake->lastSignMechanism(), "ecdsa");
@@ -272,7 +279,7 @@ TEST(DBusAgentClientWire, AnRsaPssSignArrivesWithTheTokenOfItsHash)
 {
     auto harness = BusContractTraits::servingRsaPssCert();
     const std::vector<std::uint8_t> digest(32, 0x5A);
-    const auto r = harness->client().signRaw(BusContractTraits::reader(), BusContractTraits::certId(),
+    const auto r = harness->client().signRaw(BusContractTraits::reader(), BusContractTraits::keyIdentity(),
                                              LibreSCRS::Agent::Mechanism::RsaPssSha256Sign, digest);
     ASSERT_EQ(r.status, P::Status::Ok);
     EXPECT_EQ(harness->bus->fake->lastSignMechanism(), "rsa-pss-sha256");

@@ -13,10 +13,12 @@
 
 #pragma once
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/pkcs11/AgentClient.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -56,11 +58,11 @@ public:
 
     [[nodiscard]] BytesResult certDer(const std::string& reader, const std::string& certId) override;
 
-    /// @brief Lazily fetched + cached per certId — the second call for the same
-    ///        key serves the cache. An RSA key is fetched over PublicKey, an EC
+    /// @brief Lazily fetched + cached per key identity — the second call for
+    ///        the same key serves the cache. An RSA key is fetched over PublicKey, an EC
     ///        key over EcPublicKey; any other family is NotSupported without a
     ///        call.
-    [[nodiscard]] PublicKeyResult publicKey(const std::string& reader, const std::string& certId,
+    [[nodiscard]] PublicKeyResult publicKey(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                             LibreSCRS::Agent::KeyType keyType) override;
 
     [[nodiscard]] LoginResult login(const std::string& reader) override;
@@ -70,20 +72,22 @@ public:
 
     /// @brief Only a signing mechanism of this wire is ever sent; any other
     ///        answers NotSupported without reaching the agent.
-    [[nodiscard]] BytesResult signRaw(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                       LibreSCRS::Agent::Mechanism mechanism,
                                       std::span<const std::uint8_t> input) override;
 
-    [[nodiscard]] BytesResult decrypt(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                       std::span<const std::uint8_t> ciphertext) override;
 
-    [[nodiscard]] BytesResult derive(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                      std::span<const std::uint8_t> peerPoint) override;
 
 private:
     /// @brief Do the actual ObjectManager + ReadCertificates enumeration (no cache).
+    ///        @p listingNumber is the number the listing took when it started; the
+    ///        keys it offers replace those of an older listing only.
     ///        @p complete is false when any part of it failed.
-    [[nodiscard]] AgentSnapshot enumerate(bool& complete);
+    [[nodiscard]] AgentSnapshot enumerate(std::uint64_t listingNumber, bool& complete);
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -549,6 +549,19 @@ void PrompterService::resetForTest() noexcept
     dismissEveryWindowOnGuiThread();
 }
 
+void PrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string /*kind*/,
+                                 std::map<std::string, sdbus::Variant> /*options*/)
+{
+    // Same binary-identity gate as RequestSecret: only the agent may raise a
+    // notice, so a rogue same-user process cannot put text before the holder.
+    if (authorizeCaller("ShowNotice") == 0) {
+        result.returnResults(std::string{PrompterWire::replyStatusToken(PromptReplyStatus::Unauthorized)});
+        return;
+    }
+    // No notice window yet: "error", a notice this prompter cannot show.
+    result.returnResults(std::string{PrompterWire::replyStatusToken(PromptReplyStatus::Error)});
+}
+
 uint32_t PrompterService::ProtocolVersion()
 {
     return PrompterWire::kProtocolVersion;

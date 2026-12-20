@@ -6,10 +6,13 @@
 // exercise the real codepath but no agent infrastructure is needed.
 #include "dbus/OperationAdaptorFactory.h"
 #include "operations/Operation1Adaptor.h"
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/OperationState.h> // relocated struct
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include <LibreSCRS/Agent/value/KeyRecord.h>
+#include "org.librescrs.Agent.Operation.Certificates1_adaptor.h"
 #include "org.librescrs.Agent.Operation.Identity1_adaptor.h"
 
 #include <sdbus-c++/Error.h>
@@ -23,6 +26,8 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <string>
+#include <type_traits>
 #include <thread>
 #include <vector>
 
@@ -189,6 +194,62 @@ TEST(Operation1Adaptor, CertificatesWireCarriesTheKeyFactsLast)
     EXPECT_EQ(wire[0].get<9>(), "EC");
     EXPECT_EQ(wire[0].get<10>(), 384u);
     EXPECT_TRUE(wire[0].get<11>());
+}
+
+// A certificate read answers its key records after the certificates: the
+// second argument of Result, one record per key, by identity.
+TEST(Operation1Adaptor, KeysAreTheSecondArgument)
+{
+    static_assert(std::is_invocable_v<decltype(&org::librescrs::Agent::Operation::Certificates1_adaptor::emitResult),
+                                      org::librescrs::Agent::Operation::Certificates1_adaptor&,
+                                      const LibreSCRS::Agent::Operations::Certificates1Wire&,
+                                      const LibreSCRS::Agent::Operations::Certificates1KeysWire&>,
+                  "Result carries the certificates, then the key records");
+    LibreSCRS::Agent::KeyRecord key;
+    key.keyIdentity.fill(0x5C);
+    key.label = "Signing key";
+    key.keyType = LibreSCRS::Agent::KeyType::Rsa;
+    key.keyBits = 2048;
+    key.canSign = true;
+    key.canSignPss = true;
+    key.protection = LibreSCRS::Agent::KeyProtectionKind::Pin;
+    key.pinId = "0x81";
+    const auto keys = LibreSCRS::Agent::Operations::buildCertificates1KeysWire({key});
+    ASSERT_EQ(keys.size(), 1u);
+    const auto& record = keys.front();
+    EXPECT_EQ(record.at("key_identity").get<std::vector<std::uint8_t>>(), std::vector<std::uint8_t>(32, 0x5C));
+    EXPECT_EQ(record.at("label").get<std::string>(), "Signing key");
+    EXPECT_TRUE(record.at("can_sign").get<bool>());
+    EXPECT_TRUE(record.at("can_sign_pss").get<bool>());
+    EXPECT_EQ(record.at("pin_id").get<std::string>(), "0x81");
+}
+
+// A certificate the card pairs with no key, or with a key whose public key is
+// another, names no key: its key identity is empty, whatever the snapshot holds.
+TEST(Operation1Adaptor, KeyIdentityIsEmptyWhenTheCertificateNamesNoKey)
+{
+    using LibreSCRS::Agent::CertPairing;
+    LibreSCRS::Agent::KeyIdentityBytes identity{};
+    identity.fill(0x3A);
+    std::vector<LibreSCRS::Agent::CertSnapshot> certs;
+    for (const auto pairing :
+         {CertPairing::Proven, CertPairing::CardDeclared, CertPairing::NoKey, CertPairing::KeyMismatch}) {
+        LibreSCRS::Agent::CertSnapshot cert;
+        cert.certId = std::string{LibreSCRS::Agent::certPairingToken(pairing)};
+        cert.pairing = pairing;
+        cert.keyIdentity = identity;
+        certs.push_back(cert);
+    }
+    const auto wire = LibreSCRS::Agent::Operations::buildCertificates1Wire(certs);
+    ASSERT_EQ(wire.size(), 4u);
+    const std::vector<std::uint8_t> named(identity.begin(), identity.end());
+    for (std::size_t i = 0; i < wire.size(); ++i) {
+        EXPECT_EQ(wire[i].get<12>(), certs[i].certId) << "the pairing token";
+    }
+    EXPECT_EQ(wire[0].get<13>(), named);
+    EXPECT_EQ(wire[1].get<13>(), named);
+    EXPECT_TRUE(wire[2].get<13>().empty());
+    EXPECT_TRUE(wire[3].get<13>().empty());
 }
 
 namespace {

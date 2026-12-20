@@ -4,9 +4,11 @@
 // Test-only fake librescrs-agent on a private session bus. Hosts:
 //   - built-in ObjectManager on /org/librescrs/Agent
 //   - org.librescrs.Agent.Pkcs11_1 (CertDer/PublicKey/EcPublicKey/Login/Logout/
-//     LoginState/PssCertificates/SignRaw/Decrypt/Derive)
+//     LoginState/SignRaw/Decrypt/Derive), the key methods answering only for
+//     the key the served certificate offers
 //   - a Reader1 child + (when hasCard) a Card1 child with ReadCertificates that
-//     emits Certificates1.Result then Operation1.Finished(Ok) BEFORE it replies
+//     emits Certificates1.Result (certificates + key records) then
+//     Operation1.Finished(Ok) BEFORE it replies
 //     -- what the agent does for a read it answers from its cache -- and keeps
 //     the outcome on the op's Completed/Status/ErrorCode and GetResult
 // Used by DBusAgentClientContractTest (the shared AgentClient contract over the
@@ -54,11 +56,15 @@ inline constexpr const char* kOp0 = "/org/librescrs/Agent/op/0";
 // the fake's Result shape can never drift from what the module demarshals.
 using LibreSCRS::Pkcs11Agent::CertFieldGroups;
 using LibreSCRS::Pkcs11Agent::CertResultEntry;
+using LibreSCRS::Pkcs11Agent::KeyRecordWire;
 
 inline const std::vector<std::uint8_t> kCannedSig = {0xAA, 0xBB, 0xCC, 0xDD};
 inline const std::vector<std::uint8_t> kCannedPlain = {0x11, 0x22, 0x33};
 inline const std::vector<std::uint8_t> kCannedDer = {0x30, 0x82, 0x01};
 inline constexpr const char* kCertId = "cert-abc";
+// The identity of the key the served certificate offers (32 bytes, as the
+// agent names a key); a key method naming any other answers KeyNotFound.
+inline const std::vector<std::uint8_t> kKeyIdentity(32, 0x4B);
 
 // A known RSA public key the fake serves over Pkcs11_1.PublicKey: a 256-byte
 // (2048-bit) big-endian modulus whose top byte is non-zero (the CKA_* unpadded
@@ -85,93 +91,92 @@ public:
         m_root = sdbus::createObject(conn, sdbus::ObjectPath{kRootPath});
         m_root->addObjectManager();
         m_root
-            ->addVTable(sdbus::registerMethod("CertDer")
-                            .implementedAs([this](sdbus::ObjectPath, std::string) -> std::vector<std::uint8_t> {
-                                if (!m_certDerError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_certDerError}, "certder err"};
-                                return kCannedDer;
-                            })
-                            .withInputParamNames("reader", "certId")
-                            .withOutputParamNames("der"),
-                        sdbus::registerMethod("PublicKey")
-                            .implementedAs([this](sdbus::ObjectPath, std::string)
-                                               -> std::tuple<std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
-                                if (!m_publicKeyError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_publicKeyError}, "pubkey err"};
-                                return {cannedModulus(), kCannedExponent};
-                            })
-                            .withInputParamNames("reader", "certId")
-                            .withOutputParamNames("modulus", "exponent"),
-                        sdbus::registerMethod("Login")
-                            .implementedAs([this](sdbus::ObjectPath) -> std::uint32_t {
-                                if (!m_loginError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_loginError}, "login err"};
-                                m_loggedIn = true;
-                                return 600;
-                            })
-                            .withInputParamNames("reader")
-                            .withOutputParamNames("idleTimeoutSecs"),
-                        sdbus::registerMethod("Logout")
-                            .implementedAs([this](sdbus::ObjectPath) { m_loggedIn = false; })
-                            .withInputParamNames("reader"),
-                        sdbus::registerMethod("LoginState")
-                            .implementedAs([this](sdbus::ObjectPath) -> bool {
-                                // What the bus answers for a method an older agent does not have.
-                                if (m_withoutLoginState)
-                                    throw sdbus::Error{sdbus::Error::Name{"org.freedesktop.DBus.Error.UnknownMethod"},
-                                                       "no such method"};
-                                return m_loggedIn;
-                            })
-                            .withInputParamNames("reader")
-                            .withOutputParamNames("active"),
-                        sdbus::registerMethod("PssCertificates")
-                            .implementedAs([this](sdbus::ObjectPath) -> std::vector<std::string> {
-                                return m_signsRsaPss ? std::vector<std::string>{kCertId} : std::vector<std::string>{};
-                            })
-                            .withInputParamNames("reader")
-                            .withOutputParamNames("certIds"),
-                        sdbus::registerMethod("EcPublicKey")
-                            .implementedAs(
-                                [](sdbus::ObjectPath, std::string)
-                                    -> std::tuple<std::string, std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
-                                    return {"P-384", std::vector<std::uint8_t>(48, 0x11),
-                                            std::vector<std::uint8_t>(48, 0x22)};
-                                })
-                            .withInputParamNames("reader", "certId")
-                            .withOutputParamNames("crv", "x", "y"),
-                        sdbus::registerMethod("SignRaw")
-                            .implementedAs([this](sdbus::ObjectPath, std::string, std::string mech,
-                                                  std::vector<std::uint8_t> input) -> std::vector<std::uint8_t> {
-                                if (!m_signError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_signError}, "sign err"};
-                                // Simulate a slow, human-paced on-card sign (PIN
-                                // prompt). The agent stays blocked here; the
-                                // module must NOT hold its global lock meanwhile.
-                                if (const auto d = m_signDelayMs.load(); d > 0)
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(d));
-                                m_lastSignMechanism = std::move(mech);
-                                m_lastSignInput = input;
-                                return kCannedSig;
-                            })
-                            .withInputParamNames("reader", "certId", "mech", "input")
-                            .withOutputParamNames("signature"),
-                        sdbus::registerMethod("Decrypt")
-                            .implementedAs([this](sdbus::ObjectPath, std::string, std::string,
-                                                  std::vector<std::uint8_t>) -> std::vector<std::uint8_t> {
-                                if (!m_decryptError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_decryptError}, "dec err"};
-                                return kCannedPlain;
-                            })
-                            .withInputParamNames("reader", "certId", "mech", "ciphertext")
-                            .withOutputParamNames("plaintext"),
-                        sdbus::registerMethod("Derive")
-                            .implementedAs([this](sdbus::ObjectPath, std::string, std::vector<std::uint8_t>) {
-                                if (!m_deriveError.empty())
-                                    throw sdbus::Error{sdbus::Error::Name{m_deriveError}, "derive err"};
-                                return std::vector<std::uint8_t>(48, 0x5A);
-                            })
-                            .withInputParamNames("reader", "certId", "point")
-                            .withOutputParamNames("z"))
+            ->addVTable(
+                sdbus::registerMethod("CertDer")
+                    .implementedAs([this](sdbus::ObjectPath, std::string) -> std::vector<std::uint8_t> {
+                        if (!m_certDerError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_certDerError}, "certder err"};
+                        return kCannedDer;
+                    })
+                    .withInputParamNames("reader", "certId")
+                    .withOutputParamNames("der"),
+                sdbus::registerMethod("PublicKey")
+                    .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key)
+                                       -> std::tuple<std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
+                        servedKey(key);
+                        if (!m_publicKeyError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_publicKeyError}, "pubkey err"};
+                        return {cannedModulus(), kCannedExponent};
+                    })
+                    .withInputParamNames("reader", "keyIdentity")
+                    .withOutputParamNames("modulus", "exponent"),
+                sdbus::registerMethod("Login")
+                    .implementedAs([this](sdbus::ObjectPath) -> std::uint32_t {
+                        if (!m_loginError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_loginError}, "login err"};
+                        m_loggedIn = true;
+                        return 600;
+                    })
+                    .withInputParamNames("reader")
+                    .withOutputParamNames("idleTimeoutSecs"),
+                sdbus::registerMethod("Logout")
+                    .implementedAs([this](sdbus::ObjectPath) { m_loggedIn = false; })
+                    .withInputParamNames("reader"),
+                sdbus::registerMethod("LoginState")
+                    .implementedAs([this](sdbus::ObjectPath) -> bool {
+                        // What the bus answers for a method an older agent does not have.
+                        if (m_withoutLoginState)
+                            throw sdbus::Error{sdbus::Error::Name{"org.freedesktop.DBus.Error.UnknownMethod"},
+                                               "no such method"};
+                        return m_loggedIn;
+                    })
+                    .withInputParamNames("reader")
+                    .withOutputParamNames("active"),
+                sdbus::registerMethod("EcPublicKey")
+                    .implementedAs(
+                        [](sdbus::ObjectPath, std::vector<std::uint8_t> key)
+                            -> std::tuple<std::string, std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
+                            servedKey(key);
+                            return {"P-384", std::vector<std::uint8_t>(48, 0x11), std::vector<std::uint8_t>(48, 0x22)};
+                        })
+                    .withInputParamNames("reader", "keyIdentity")
+                    .withOutputParamNames("crv", "x", "y"),
+                sdbus::registerMethod("SignRaw")
+                    .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key, std::string mech,
+                                          std::vector<std::uint8_t> input) -> std::vector<std::uint8_t> {
+                        servedKey(key);
+                        if (!m_signError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_signError}, "sign err"};
+                        // Simulate a slow, human-paced on-card sign (PIN
+                        // prompt). The agent stays blocked here; the
+                        // module must NOT hold its global lock meanwhile.
+                        if (const auto d = m_signDelayMs.load(); d > 0)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(d));
+                        m_lastSignMechanism = std::move(mech);
+                        m_lastSignInput = input;
+                        return kCannedSig;
+                    })
+                    .withInputParamNames("reader", "keyIdentity", "mech", "input")
+                    .withOutputParamNames("signature"),
+                sdbus::registerMethod("Decrypt")
+                    .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key, std::string,
+                                          std::vector<std::uint8_t>) -> std::vector<std::uint8_t> {
+                        servedKey(key);
+                        if (!m_decryptError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_decryptError}, "dec err"};
+                        return kCannedPlain;
+                    })
+                    .withInputParamNames("reader", "keyIdentity", "mech", "ciphertext")
+                    .withOutputParamNames("plaintext"),
+                sdbus::registerMethod("Derive")
+                    .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key, std::vector<std::uint8_t>) {
+                        servedKey(key);
+                        if (!m_deriveError.empty())
+                            throw sdbus::Error{sdbus::Error::Name{m_deriveError}, "derive err"};
+                        return std::vector<std::uint8_t>(48, 0x5A);
+                    })
+                    .withInputParamNames("reader", "keyIdentity", "point")
+                    .withOutputParamNames("z"))
             .forInterface(sdbus::InterfaceName{kPkcs11Iface});
 
         m_reader = sdbus::createObject(conn, sdbus::ObjectPath{kReader0});
@@ -195,16 +200,17 @@ public:
         }
 
         m_op = sdbus::createObject(conn, sdbus::ObjectPath{kOp0});
-        m_op->addVTable(sdbus::registerSignal("Result").withParameters<std::vector<CertResultEntry>>("certificates"),
-                        sdbus::registerMethod("GetResult")
-                            .implementedAs([this]() -> std::vector<CertResultEntry> {
-                                const std::lock_guard lk(m_resultMtx);
-                                if (!m_completed)
-                                    throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.NoResult"},
-                                                       "no result"};
-                                return m_lastResult;
-                            })
-                            .withOutputParamNames("certificates"))
+        m_op->addVTable(
+                sdbus::registerSignal("Result")
+                    .withParameters<std::vector<CertResultEntry>, std::vector<KeyRecordWire>>("certificates", "keys"),
+                sdbus::registerMethod("GetResult")
+                    .implementedAs([this]() -> std::tuple<std::vector<CertResultEntry>, std::vector<KeyRecordWire>> {
+                        const std::lock_guard lk(m_resultMtx);
+                        if (!m_completed)
+                            throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.NoResult"}, "no result"};
+                        return {m_lastResult, m_lastKeys};
+                    })
+                    .withOutputParamNames("certificates", "keys"))
             .forInterface(sdbus::InterfaceName{kCertificatesIface});
         m_op->addVTable(sdbus::registerSignal("Finished")
                             .withParameters<std::uint32_t, std::uint32_t, std::string, std::string>(
@@ -267,7 +273,7 @@ public:
     {
         m_alwaysAuthenticate = on;
     }
-    // Name the served certificate's key as one the agent signs RSA-PSS with.
+    // The served key's record says the agent signs RSA-PSS with it.
     void serveRsaPssKey()
     {
         m_signsRsaPss = true;
@@ -367,22 +373,55 @@ private:
                           m_keyId,
                           m_keyType,
                           m_keyBits,
-                          m_canDerive};
+                          m_canDerive,
+                          std::string{"proven"},
+                          kKeyIdentity};
         std::vector<CertResultEntry> certs;
-        if (!m_noCertificate)
+        std::vector<KeyRecordWire> keys;
+        if (!m_noCertificate) {
             certs.push_back(e);
+            keys.push_back(keyRecord());
+        }
         {
             const std::lock_guard lk(m_resultMtx);
             m_lastResult = certs;
+            m_lastKeys = keys;
             m_completed = true;
         }
         m_op->emitSignal(sdbus::SignalName{"Result"})
             .onInterface(sdbus::InterfaceName{kCertificatesIface})
-            .withArguments(certs);
+            .withArguments(certs, keys);
         m_op->emitSignal(sdbus::SignalName{"Finished"})
             .onInterface(sdbus::InterfaceName{kOperation1Iface})
             .withArguments(std::uint32_t{0}, std::uint32_t{0}, std::string{}, std::string{});
         return sdbus::ObjectPath{kOp0};
+    }
+
+    // The record of the served key, in the agent's own words.
+    [[nodiscard]] KeyRecordWire keyRecord() const
+    {
+        const bool ec = m_keyType == "EC";
+        return {{"key_identity", sdbus::Variant{kKeyIdentity}},
+                {"label", sdbus::Variant{std::string{"Fake Key"}}},
+                {"key_type", sdbus::Variant{m_keyType}},
+                {"key_bits", sdbus::Variant{m_keyBits}},
+                {"can_sign", sdbus::Variant{m_signingCapable}},
+                {"can_decipher", sdbus::Variant{!ec}},
+                {"can_derive", sdbus::Variant{m_canDerive}},
+                {"can_sign_pss", sdbus::Variant{m_signsRsaPss}},
+                {"always_authenticate", sdbus::Variant{m_alwaysAuthenticate}},
+                {"protection", sdbus::Variant{std::string{"pin"}}},
+                {"pin_id", sdbus::Variant{std::string{"0x81"}}},
+                {"activation_pending", sdbus::Variant{false}},
+                {"activatable", sdbus::Variant{false}},
+                {"card_id", sdbus::Variant{std::vector<std::uint8_t>{0x0C}}}};
+    }
+
+    // A key method names the served key or none the agent knows.
+    static void servedKey(const std::vector<std::uint8_t>& key)
+    {
+        if (key != kKeyIdentity)
+            throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.KeyNotFound"}, "no such key"};
     }
 
     std::unique_ptr<sdbus::IObject> m_root;
@@ -415,6 +454,7 @@ private:
     std::mutex m_resultMtx;
     bool m_completed = false;
     std::vector<CertResultEntry> m_lastResult;
+    std::vector<KeyRecordWire> m_lastKeys;
 };
 
 // Stand up the fake on a private session bus and claim the agent's well-known

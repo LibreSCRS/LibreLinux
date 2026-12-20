@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -66,6 +67,139 @@ using ManagedObjects = std::map<sdbus::ObjectPath, std::map<std::string, std::ma
 
 // CertFieldGroups + CertResultEntry (the Certificates1.Result tuple) live in
 // CertResultWire.h — one definition shared with the test fake.
+
+// What the module takes from one key record.
+struct KeyRecordFacts
+{
+    LibreSCRS::Agent::KeyIdentityBytes identity{};
+    bool activationPending = false;
+    bool activatable = false;
+    bool canSignPss = false;
+};
+
+// The D-Bus type of every entry a key record may carry. An entry of another
+// type makes the record malformed, as a field of the wrong type makes the
+// socket codec refuse its frame; an entry this module does not know is a newer
+// agent's addition and is not read.
+constexpr std::pair<std::string_view, std::string_view> kKeyRecordTypes[] = {
+    {"key_identity", "ay"},
+    {"label", "s"},
+    {"key_type", "s"},
+    {"key_bits", "u"},
+    {"can_sign", "b"},
+    {"can_decipher", "b"},
+    {"can_derive", "b"},
+    {"can_sign_pss", "b"},
+    {"always_authenticate", "b"},
+    {"protection", "s"},
+    {"pin_id", "s"},
+    {"activation_pending", "b"},
+    {"activatable", "b"},
+    {"activation_guidance_key", "s"},
+    {"activation_guidance_fallback", "s"},
+    {"card_id", "ay"},
+};
+
+template <typename T>
+T recordEntry(const KeyRecordWire& record, const char* key, T absent = {})
+{
+    const auto it = record.find(key);
+    return it == record.end() ? absent : it->second.get<T>();
+}
+
+// One key record, by the rules the socket codec and the Qt client
+// (KeyRecords.h) hold the same record to; nothing when it is malformed, which
+// refuses the whole listing. Malformed: an entry of the wrong type, an identity
+// that is not 32 bytes, or a pin_id that is not present exactly when a known
+// protection is "pin". A protection token this module does not know reads as
+// unknown, and the PIN it names is not judged.
+std::optional<KeyRecordFacts> keyRecordFacts(const KeyRecordWire& record)
+{
+    for (const auto& [key, type] : kKeyRecordTypes) {
+        const auto it = record.find(std::string{key});
+        if (it == record.end())
+            continue;
+        const char* actual = it->second.peekValueType();
+        if (actual == nullptr || std::string_view{actual} != type)
+            return std::nullopt;
+    }
+    const auto identity =
+        LibreSCRS::Agent::keyIdentityFrom(recordEntry<std::vector<std::uint8_t>>(record, "key_identity"));
+    if (!identity)
+        return std::nullopt;
+    if (const auto protection =
+            LibreSCRS::Agent::keyProtectionFromToken(recordEntry<std::string>(record, "protection"))) {
+        if ((*protection == LibreSCRS::Agent::KeyProtectionKind::Pin) != record.contains("pin_id"))
+            return std::nullopt;
+    }
+    return KeyRecordFacts{.identity = *identity,
+                          .activationPending = recordEntry<bool>(record, "activation_pending"),
+                          .activatable = recordEntry<bool>(record, "activatable"),
+                          .canSignPss = recordEntry<bool>(record, "can_sign_pss")};
+}
+
+// A card's listing as the transport-neutral certificates certEntryFrom()
+// judges; nothing when the listing is malformed, which refuses it whole, as the
+// socket codec refuses the frame. A certificate offers a key only beside a
+// pairing that offers one ("proven", "cardDeclared") and only when the listing
+// has that key's record: the record is where what the key may do lives.
+// Malformed besides a bad key record: a certificate naming a key that is not
+// 32 bytes, or naming one beside a known pairing that offers none. A pairing
+// token this module does not know offers no key, and the key it names is
+// dropped.
+std::optional<std::vector<NeutralCert>> neutralCertsFrom(const std::vector<CertResultEntry>& entries,
+                                                         const std::vector<KeyRecordWire>& keys)
+{
+    std::map<LibreSCRS::Agent::KeyIdentityBytes, KeyRecordFacts> records;
+    for (const auto& record : keys) {
+        const auto facts = keyRecordFacts(record);
+        if (!facts)
+            return std::nullopt;
+        records.emplace(facts->identity, *facts);
+    }
+
+    std::vector<NeutralCert> out;
+    out.reserve(entries.size());
+    for (const auto& e : entries) {
+        std::optional<LibreSCRS::Agent::KeyIdentityBytes> named;
+        if (const auto& raw = e.get<13>(); !raw.empty()) {
+            named = LibreSCRS::Agent::keyIdentityFrom(raw);
+            if (!named)
+                return std::nullopt;
+        }
+        if (const auto pairing = LibreSCRS::Agent::certPairingFromToken(e.get<12>())) {
+            if (named && !LibreSCRS::Agent::offersKey(*pairing))
+                return std::nullopt;
+        } else {
+            named.reset();
+        }
+
+        NeutralCert cert;
+        cert.certId = e.get<0>();
+        cert.signingCapable = e.get<1>();
+        cert.keyUsageBits = e.get<3>();
+        cert.alwaysAuthenticate = e.get<7>();
+        cert.keyId = e.get<8>();
+        cert.keyType = LibreSCRS::Agent::keyTypeFromToken(e.get<9>());
+        cert.keyBits = e.get<10>();
+        cert.canDerive = e.get<11>();
+        if (named) {
+            if (const auto it = records.find(*named); it != records.end()) {
+                cert.key = NeutralKey{.identity = it->second.identity,
+                                      .activationPending = it->second.activationPending,
+                                      .activatable = it->second.activatable,
+                                      .canSignPss = it->second.canSignPss};
+            }
+        }
+        const auto& fields = e.get<2>();
+        if (auto sg = fields.find("subject"); sg != fields.end()) {
+            if (auto cn = sg->second.find("cn"); cn != sg->second.end())
+                cert.subjectCn = cn->second.get<2>().get<std::string>();
+        }
+        out.push_back(std::move(cert));
+    }
+    return out;
+}
 
 } // namespace
 
@@ -114,6 +248,14 @@ struct DBusAgentClient::Impl
     AgentSnapshot cached;
     std::atomic<bool> dirty{true}; // first snapshot() always enumerates
 
+    // Listings can overlap: a slot query asks again while an older listing
+    // still waits on a card. Each takes a number when it starts, and what it
+    // found is kept only if no listing started after it has been kept, so the
+    // older one ending last does not undo the newer one.
+    std::atomic<std::uint64_t> listingsStarted{0};
+    std::uint64_t cachedListing = 0;  // under cacheMtx
+    std::uint64_t offeredListing = 0; // under offeredMtx
+
     // Cards whose last read ended in a way asking again would repeat
     // (CertificateRead::settled), kept until the next ObjectManager signal.
     // Another card's failed read re-enumerates; it must not re-read these,
@@ -123,12 +265,20 @@ struct DBusAgentClient::Impl
     std::set<std::string> settledCards;
     std::uint64_t generation = 0;
 
-    // Public-key cache keyed by certId. A cert's public key is immutable, so
-    // once fetched it is served from here (ssh/NSS read CKA_MODULUS /
-    // CKA_PUBLIC_EXPONENT or CKA_EC_POINT repeatedly). Only successful fetches
-    // are cached; an error is retried on the next call.
+    // Public-key cache keyed by the key's identity, the argument every such
+    // call names. A key's public half is immutable, so once fetched it is
+    // served from here (ssh/NSS read CKA_MODULUS / CKA_PUBLIC_EXPONENT or
+    // CKA_EC_POINT repeatedly). Only successful fetches are cached; an error
+    // is retried on the next call.
     std::mutex pubKeyMtx;
-    std::map<std::string, LibreSCRS::Agent::Operations::CertPublicKey> pubKeyCache;
+    std::map<LibreSCRS::Agent::KeyIdentityBytes, LibreSCRS::Agent::Operations::CertPublicKey> pubKeyCache;
+
+    // The keys the certificates of the last listing offer, rebuilt from the
+    // newest listing the agent answered. A key not among them is one no certificate
+    // offers: the client answers KeyNotFound without asking the agent, as the
+    // socket client does.
+    std::mutex offeredMtx;
+    std::set<LibreSCRS::Agent::KeyIdentityBytes> offeredKeys;
 
     Impl()
     {
@@ -158,7 +308,7 @@ struct DBusAgentClient::Impl
                 .call([this](const sdbus::ObjectPath&, const std::vector<std::string>&) {
                     forgetSettled();
                     dirty.store(true, std::memory_order_release);
-                    // Hygiene: a card-remove invalidates the per-certId public
+                    // Hygiene: a card-remove invalidates the cached public
                     // keys too. Public data, so no leak, but a removed card's key
                     // must not be served from the cache after the card is gone.
                     std::lock_guard lk(pubKeyMtx);
@@ -216,6 +366,33 @@ struct DBusAgentClient::Impl
         }
     }
 
+    [[nodiscard]] bool offers(const LibreSCRS::Agent::KeyIdentityBytes& key)
+    {
+        const std::lock_guard lk(offeredMtx);
+        return offeredKeys.contains(key);
+    }
+
+    // The answer for a key the last listing does not offer: KeyNotFound while
+    // the agent is on the bus, DeviceRemoved when nobody owns its name, as the
+    // socket client tells the two apart by whether it can connect. Asks the
+    // bus daemon, never the agent.
+    [[nodiscard]] Status notOffered() noexcept
+    {
+        try {
+            auto daemon = sdbus::createProxy(*conn, sdbus::ServiceName{"org.freedesktop.DBus"},
+                                             sdbus::ObjectPath{"/org/freedesktop/DBus"});
+            bool owned = false;
+            daemon->callMethod("NameHasOwner")
+                .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus"})
+                .withTimeout(kLoginStateTimeout)
+                .withArguments(std::string{kServiceName})
+                .storeResultsTo(owned);
+            return owned ? Status::KeyNotFound : Status::DeviceRemoved;
+        } catch (...) {
+            return Status::DeviceRemoved;
+        }
+    }
+
     void forgetSettled()
     {
         const std::lock_guard lk(settledMtx);
@@ -247,12 +424,14 @@ struct DBusAgentClient::Impl
 
     // Drive a per-card ReadCertificates operation and collect its
     // certificates once it has finished.
-    ReadOutcome readCerts(const sdbus::ObjectPath& cardPath, std::vector<CertResultEntry>& out)
+    ReadOutcome readCerts(const sdbus::ObjectPath& cardPath, std::vector<CertResultEntry>& out,
+                          std::vector<KeyRecordWire>& keys)
     {
         try {
             auto read = readCertificates(*conn, cardPath);
             if (read.ok()) {
                 out = std::move(read.certificates);
+                keys = std::move(read.keys);
                 return ReadOutcome::Read;
             }
             return read.settled() ? ReadOutcome::Settled : ReadOutcome::AskAgain;
@@ -260,31 +439,6 @@ struct DBusAgentClient::Impl
             return refusalSettles(e.getName()) ? ReadOutcome::Settled : ReadOutcome::AskAgain;
         } catch (...) {
             return ReadOutcome::AskAgain;
-        }
-    }
-
-    // The certIds of the card in @p readerPath whose key the agent signs
-    // RSA-PSS with. An answer is a verdict, an empty one too; so is an agent
-    // from before this method (UnknownMethod), which signs RSA-PSS with no
-    // key. Anything else is not -- no answer in time, or an agent with no
-    // completed read of the card on record -- and yields nullopt: the
-    // snapshot goes out without RSA-PSS for the card and is asked for again.
-    std::optional<std::set<std::string>> pssCertificates(const sdbus::ObjectPath& readerPath)
-    {
-        try {
-            std::vector<std::string> certIds;
-            rootProxy->callMethod("PssCertificates")
-                .onInterface(sdbus::InterfaceName{kPkcs11Iface})
-                .withTimeout(kLoginStateTimeout)
-                .withArguments(readerPath)
-                .storeResultsTo(certIds);
-            return std::set<std::string>{certIds.begin(), certIds.end()};
-        } catch (const sdbus::Error& e) {
-            if (e.getName() == "org.freedesktop.DBus.Error.UnknownMethod")
-                return std::set<std::string>{};
-            return std::nullopt;
-        } catch (...) {
-            return std::nullopt;
         }
     }
 };
@@ -328,10 +482,16 @@ AgentSnapshot DBusAgentClient::snapshot()
     }
 
     bool complete = false;
-    AgentSnapshot snap = enumerate(complete);
+    const auto listing = ++m_impl->listingsStarted;
+    AgentSnapshot snap = enumerate(listing, complete);
     {
         std::lock_guard lk(m_impl->cacheMtx);
+        // A newer listing has been kept: it answers, and it alone decides
+        // whether to ask again.
+        if (listing < m_impl->cachedListing)
+            return m_impl->cached;
         m_impl->cached = snap;
+        m_impl->cachedListing = listing;
     }
     // A snapshot that failed on the way anywhere -- the agent restarting, a
     // read that timed out or was refused as busy -- is served this once and
@@ -342,7 +502,7 @@ AgentSnapshot DBusAgentClient::snapshot()
     return snap;
 }
 
-AgentSnapshot DBusAgentClient::enumerate(bool& complete)
+AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& complete)
 {
     AgentSnapshot snap;
     complete = false;
@@ -359,6 +519,8 @@ AgentSnapshot DBusAgentClient::enumerate(bool& complete)
         return snap; // agent gone -> empty snapshot (no slots)
     }
     complete = true;
+    // This listing replaces what the last one said about every key.
+    std::set<LibreSCRS::Agent::KeyIdentityBytes> offered;
 
     // First pass: collect readers (one slot each) and their card path / pre-read.
     for (const auto& [path, ifaces] : managed) {
@@ -404,38 +566,25 @@ AgentSnapshot DBusAgentClient::enumerate(bool& complete)
             const auto preAuth = preReadAuthFromToken(preRead);
 
             std::vector<CertResultEntry> certs;
+            std::vector<KeyRecordWire> keys;
             const std::string card{cardPath};
             const auto outcome =
-                m_impl->isSettled(card) ? Impl::ReadOutcome::Settled : m_impl->readCerts(cardPath, certs);
+                m_impl->isSettled(card) ? Impl::ReadOutcome::Settled : m_impl->readCerts(cardPath, certs, keys);
             if (outcome == Impl::ReadOutcome::AskAgain) {
                 complete = false;
             } else if (outcome == Impl::ReadOutcome::Settled) {
                 m_impl->settle(card, readGeneration);
-            } else {
-                // One question per card, asked after its certificates are in:
-                // the agent answers it from that read.
-                const auto signsPss = m_impl->pssCertificates(path);
-                if (!signsPss)
-                    complete = false;
-                for (const auto& e : certs) {
-                    NeutralCert cert;
-                    cert.certId = e.get<0>();
-                    cert.signingCapable = e.get<1>();
-                    cert.keyUsageBits = e.get<3>();
-                    cert.alwaysAuthenticate = e.get<7>();
-                    cert.keyId = e.get<8>();
-                    cert.keyType = LibreSCRS::Agent::keyTypeFromToken(e.get<9>());
-                    cert.keyBits = e.get<10>();
-                    cert.canDerive = e.get<11>();
-                    cert.canSignPss = signsPss && signsPss->contains(cert.certId);
-                    const auto& fields = e.get<2>();
-                    if (auto sg = fields.find("subject"); sg != fields.end()) {
-                        if (auto cn = sg->second.find("cn"); cn != sg->second.end())
-                            cert.subjectCn = cn->second.get<2>().get<std::string>();
-                    }
+            } else if (const auto listing = neutralCertsFrom(certs, keys)) {
+                for (const auto& cert : *listing) {
+                    if (cert.key)
+                        offered.insert(cert.key->identity);
                     if (auto entry = certEntryFrom(cert, preAuth))
                         reader.certs.push_back(std::move(*entry));
                 }
+            } else {
+                // A listing the socket transport would refuse is refused
+                // whole here too, and asked for again.
+                complete = false;
             }
             // What a loader shows for the token, and what tells two of them
             // apart: the same derivation the socket transport uses.
@@ -446,6 +595,13 @@ AgentSnapshot DBusAgentClient::enumerate(bool& complete)
         snap.readers.push_back(std::move(reader));
     }
 
+    {
+        const std::lock_guard lk(m_impl->offeredMtx);
+        if (listingNumber > m_impl->offeredListing) {
+            m_impl->offeredKeys = std::move(offered);
+            m_impl->offeredListing = listingNumber;
+        }
+    }
     return snap;
 }
 
@@ -455,6 +611,12 @@ namespace {
 std::unique_ptr<sdbus::IProxy> pkcs11Proxy(sdbus::IConnection& conn)
 {
     return sdbus::createProxy(conn, sdbus::ServiceName{kServiceName}, sdbus::ObjectPath{kRootPath});
+}
+
+// A raw call names its key by identity, as the bus spells it: `ay`.
+std::vector<std::uint8_t> identityArgument(const LibreSCRS::Agent::KeyIdentityBytes& key)
+{
+    return {key.begin(), key.end()};
 }
 
 } // namespace
@@ -482,7 +644,7 @@ BytesResult DBusAgentClient::certDer(const std::string& reader, const std::strin
     return r;
 }
 
-PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const std::string& certId,
+PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                            LibreSCRS::Agent::KeyType keyType)
 {
     using LibreSCRS::Agent::KeyType;
@@ -490,13 +652,18 @@ PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const std:
     if (!connected()) {
         return std::unexpected(Status::DeviceRemoved);
     }
+    // A key the last listing does not offer: answered here, without asking
+    // the agent -- unless there is no agent at all.
+    if (!m_impl->offers(key)) {
+        return std::unexpected(m_impl->notOffered());
+    }
 
     // Serve a cached success without another round-trip. The cache holds the
     // key the agent served; a request for another family is answered as an
     // uncached one would be.
     {
         std::lock_guard lk(m_impl->pubKeyMtx);
-        if (auto it = m_impl->pubKeyCache.find(certId); it != m_impl->pubKeyCache.end()) {
+        if (auto it = m_impl->pubKeyCache.find(key); it != m_impl->pubKeyCache.end()) {
             const KeyType cached = std::holds_alternative<Ops::EcPublicKey>(it->second) ? KeyType::Ec : KeyType::Rsa;
             if (cached != keyType) {
                 return std::unexpected(Status::NotSupported);
@@ -505,7 +672,7 @@ PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const std:
         }
     }
 
-    Ops::CertPublicKey key;
+    Ops::CertPublicKey publicHalf;
     try {
         auto proxy = pkcs11Proxy(*m_impl->conn);
         if (keyType == KeyType::Rsa) {
@@ -513,17 +680,17 @@ PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const std:
             proxy->callMethod("PublicKey")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
                 .withTimeout(kPublicDataTimeout)
-                .withArguments(sdbus::ObjectPath{reader}, certId)
+                .withArguments(sdbus::ObjectPath{reader}, identityArgument(key))
                 .storeResultsTo(rsa.modulus, rsa.exponent);
-            key = std::move(rsa);
+            publicHalf = std::move(rsa);
         } else if (keyType == KeyType::Ec) {
             Ops::EcPublicKey ec;
             proxy->callMethod("EcPublicKey")
                 .onInterface(sdbus::InterfaceName{kPkcs11Iface})
                 .withTimeout(kPublicDataTimeout)
-                .withArguments(sdbus::ObjectPath{reader}, certId)
+                .withArguments(sdbus::ObjectPath{reader}, identityArgument(key))
                 .storeResultsTo(ec.crv, ec.x, ec.y);
-            key = std::move(ec);
+            publicHalf = std::move(ec);
         } else {
             // No wire method serves an Other key, and none is modelled.
             return std::unexpected(Status::NotSupported);
@@ -534,9 +701,9 @@ PublicKeyResult DBusAgentClient::publicKey(const std::string& reader, const std:
 
     {
         std::lock_guard lk(m_impl->pubKeyMtx);
-        m_impl->pubKeyCache[certId] = key;
+        m_impl->pubKeyCache[key] = publicHalf;
     }
-    return key;
+    return publicHalf;
 }
 
 LoginResult DBusAgentClient::login(const std::string& reader)
@@ -593,7 +760,7 @@ Status DBusAgentClient::logout(const std::string& reader)
     }
 }
 
-BytesResult DBusAgentClient::signRaw(const std::string& reader, const std::string& certId,
+BytesResult DBusAgentClient::signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                      LibreSCRS::Agent::Mechanism mechanism, std::span<const std::uint8_t> input)
 {
     BytesResult r;
@@ -609,13 +776,19 @@ BytesResult DBusAgentClient::signRaw(const std::string& reader, const std::strin
         r.status = Status::DeviceRemoved;
         return r;
     }
+    // A key the last listing does not offer: answered here, without asking
+    // the agent -- unless there is no agent at all.
+    if (!m_impl->offers(key)) {
+        r.status = m_impl->notOffered();
+        return r;
+    }
     try {
         // The input (DigestInfo, raw message or digest) and the returned
         // signature pass straight through and are NEVER logged.
         auto proxy = pkcs11Proxy(*m_impl->conn);
         auto sig = callInteractive<std::vector<std::uint8_t>>(
             *proxy, sdbus::InterfaceName{kPkcs11Iface}, "SignRaw", kInteractiveTimeout, sdbus::ObjectPath{reader},
-            certId, token, std::vector<std::uint8_t>{input.begin(), input.end()});
+            identityArgument(key), token, std::vector<std::uint8_t>{input.begin(), input.end()});
         r.status = Status::Ok;
         r.bytes = std::move(sig);
     } catch (...) {
@@ -624,12 +797,18 @@ BytesResult DBusAgentClient::signRaw(const std::string& reader, const std::strin
     return r;
 }
 
-BytesResult DBusAgentClient::decrypt(const std::string& reader, const std::string& certId,
+BytesResult DBusAgentClient::decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                      std::span<const std::uint8_t> ciphertext)
 {
     BytesResult r;
     if (!connected()) {
         r.status = Status::DeviceRemoved;
+        return r;
+    }
+    // A key the last listing does not offer: answered here, without asking
+    // the agent -- unless there is no agent at all.
+    if (!m_impl->offers(key)) {
+        r.status = m_impl->notOffered();
         return r;
     }
     try {
@@ -638,7 +817,8 @@ BytesResult DBusAgentClient::decrypt(const std::string& reader, const std::strin
         // for the caller to miss when it wipes r.bytes.
         auto plain = callInteractive<std::vector<std::uint8_t>>(
             *proxy, sdbus::InterfaceName{kPkcs11Iface}, "Decrypt", kInteractiveTimeout, sdbus::ObjectPath{reader},
-            certId, std::string{LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt)},
+            identityArgument(key),
+            std::string{LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt)},
             std::vector<std::uint8_t>{ciphertext.begin(), ciphertext.end()});
         r.status = Status::Ok;
         r.bytes = std::move(plain);
@@ -648,12 +828,18 @@ BytesResult DBusAgentClient::decrypt(const std::string& reader, const std::strin
     return r;
 }
 
-BytesResult DBusAgentClient::derive(const std::string& reader, const std::string& certId,
+BytesResult DBusAgentClient::derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                     std::span<const std::uint8_t> peerPoint)
 {
     BytesResult r;
     if (!connected()) {
         r.status = Status::DeviceRemoved;
+        return r;
+    }
+    // A key the last listing does not offer: answered here, without asking
+    // the agent -- unless there is no agent at all.
+    if (!m_impl->offers(key)) {
+        r.status = m_impl->notOffered();
         return r;
     }
     try {
@@ -662,7 +848,7 @@ BytesResult DBusAgentClient::derive(const std::string& reader, const std::string
         auto proxy = pkcs11Proxy(*m_impl->conn);
         auto z = callInteractive<std::vector<std::uint8_t>>(
             *proxy, sdbus::InterfaceName{kPkcs11Iface}, "Derive", kInteractiveTimeout, sdbus::ObjectPath{reader},
-            certId, std::vector<std::uint8_t>{peerPoint.begin(), peerPoint.end()});
+            identityArgument(key), std::vector<std::uint8_t>{peerPoint.begin(), peerPoint.end()});
         r.status = Status::Ok;
         r.bytes = std::move(z);
     } catch (...) {

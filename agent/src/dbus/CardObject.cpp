@@ -6,6 +6,7 @@
 #include "AgentErrorNames.h" // shared wire error-name table (hoisted UnsupportedOnThisCard + credential errors)
 #include "AgentObjectPath.h" // objectIdFromPath (reader path -> ObjectId)
 #include <LibreSCRS/Agent/AgentCore.h>
+#include <LibreSCRS/Agent/KeyIdentity.h> // keyIdentityFrom
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include <LibreSCRS/Logging.h>
 #include "CallerIdentity.h"
@@ -735,9 +736,9 @@ const char* entryErrorMessage(EntryError err) noexcept
     case EntryError::UnknownCredential:
         return "pinId does not match any credential from the latest ListCredentials";
     case EntryError::AmbiguousCredential:
-        // Distinct ids sharing one label: the seam addresses the card by label,
-        // so the plugin would have to guess which PIN the user meant.
-        return "pinId addresses a credential label that is not unique on this card";
+        // No longer produced by entry validation; kept so the switch stays
+        // exhaustive over the agent's vocabulary.
+        return "pinId does not address one credential on this card";
     case EntryError::UnknownVerb:
     case EntryError::UnknownOption:
     case EntryError::InvalidCombination:
@@ -792,24 +793,25 @@ sdbus::ObjectPath CardObject::managePinGranted(const std::string& pinId, const s
         }
     }
 
-    // A DEFINED key with the wrong variant type is an entry error too: silently
-    // coercing a mistyped activateKey to false would run a different mutation
-    // than the client asked for (the closed-options rule covers types, not just
-    // key names).
-    bool activateKey = false;
+    // A DEFINED key with the wrong variant type is an entry error too (the
+    // closed-options rule covers types, not just key names): activateKey is the
+    // identity of a key, ay. A boolean -- what older clients sent -- or any other
+    // type is refused, never coerced into a mutation the client did not ask for.
+    // Its length, its verb and whether the record protects it are judged by
+    // validatePinManageRequest against the latest listing.
+    std::optional<std::vector<std::uint8_t>> activateKey;
     if (const auto it = options.find(kOptionActivateKey); it != options.end()) {
-        try {
-            activateKey = it->second.get<bool>();
-        } catch (const sdbus::Error&) {
-            throw sdbus::Error{sdbus::Error::Name{kInvalidRequestErrName}, "activateKey must be a boolean"};
+        if (!it->second.containsValueOfType<std::vector<std::uint8_t>>()) {
+            throw sdbus::Error{sdbus::Error::Name{kInvalidRequestErrName}, "activateKey must be a key identity (ay)"};
         }
+        activateKey = it->second.get<std::vector<std::uint8_t>>();
     }
 
     Operations::PinManageRequest request{
         .cardKey = m_deps.cardKey,
         .pinId = pinId,
         .verb = verb,
-        .activateKey = activateKey,
+        .activateKey = std::move(activateKey),
     };
     // Resolve the addressed record against the LATEST listing captured at entry. A
     // client that never listed (no snapshot) or names an unknown id is rejected here
@@ -827,28 +829,39 @@ sdbus::ObjectPath CardObject::managePinGranted(const std::string& pinId, const s
         sender, requester);
 }
 
-void CardObject::ActivateSigningKey(sdbus::Result<sdbus::ObjectPath>&& result)
+void CardObject::ActivateSigningKey(sdbus::Result<sdbus::ObjectPath>&& result, std::vector<std::uint8_t> keyIdentity)
 {
     if (!hasPinManagementCapability()) {
         result.returnError(
             sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PinManagement capability"});
         return;
     }
-    // Authorize + rate-limit (BEFORE any prompt). No client-supplied arguments to
-    // validate — the addressed signing-key record is resolved inside the operation
-    // from the latest listing (a card that exposes none answers unsupported).
+    // Authorize + rate-limit (BEFORE any prompt). The key is resolved inside the
+    // operation from the latest listing: one the card does not offer, or cannot
+    // activate, is a valid call answered unsupported.
     const std::string sender = callerSender();
     const std::string requester = callerRequesterLabel();
     authorizeThenReply(m_core.authorizer(), kActionCredentialsManage, sender, std::move(result),
                        "Not authorized to manage credentials", m_grantGate,
-                       [this, sender, requester] { return activateSigningKeyGranted(sender, requester); });
+                       [this, keyIdentity = std::move(keyIdentity), sender, requester] {
+                           return activateSigningKeyGranted(keyIdentity, sender, requester);
+                       });
 }
 
-sdbus::ObjectPath CardObject::activateSigningKeyGranted(const std::string& sender, const std::string& requester)
+sdbus::ObjectPath CardObject::activateSigningKeyGranted(const std::vector<std::uint8_t>& keyIdentity,
+                                                        const std::string& sender, const std::string& requester)
 {
     rateLimitCredentialMutation(sender);
 
-    return launch(makeCredentialsChannel, Operations::OperationLauncher::ActivateSigningKey{}, sender, requester);
+    const auto key = keyIdentityFrom(keyIdentity);
+    if (!key) {
+        throw sdbus::Error{sdbus::Error::Name{kInvalidRequestErrName}, "keyIdentity must be 32 bytes"};
+    }
+    // The operation's own gate for a step on the key's PIN is the budget unit
+    // alone: this call was authorized as PIN management above.
+    return launch(makeCredentialsChannel,
+                  Operations::OperationLauncher::ActivateSigningKey{.key = LibreSCRS::Plugin::KeyId{*key}}, sender,
+                  requester);
 }
 
 sdbus::ObjectPath CardObject::ListCredentials()

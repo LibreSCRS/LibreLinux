@@ -10,8 +10,8 @@ link_libraries(librelinux-common)
 # through a relative path into a directory that no longer exists.
 link_libraries(LibreAgent::Pkcs11Facade)
 
-# Wire-shape pin: the shared CertResultEntry marshals to the frozen
-# a(sba{sa{s(ssv)}}uasasubaysub) (no .so, no D-Bus, no card).
+# Wire-shape pin: the shared CertResultEntry and KeyRecordWire marshal to the
+# frozen a(sba{sa{s(ssv)}}uasasubaysubsay) and aa{sv} (no .so, no D-Bus, no card).
 add_executable(CertResultWireSignatureTest CertResultWireSignatureTest.cpp)
 target_include_directories(CertResultWireSignatureTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_compile_features(CertResultWireSignatureTest PRIVATE cxx_std_23)

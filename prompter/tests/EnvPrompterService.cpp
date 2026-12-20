@@ -177,6 +177,20 @@ void EnvPrompterService::Reset()
     (void)authorizeCaller("Reset");
 }
 
+void EnvPrompterService::ShowNotice(sdbus::Result<std::string>&& result, std::string /*kind*/,
+                                    std::map<std::string, sdbus::Variant> /*options*/)
+{
+    // The caller gate of every method here. Reset and Cancel do nothing
+    // either way, so for them the gate only logs a rejection; ShowNotice
+    // answers, and a non-agent caller is answered "unauthorized".
+    if (authorizeCaller("ShowNotice") == 0) {
+        result.returnResults(
+            std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Unauthorized)});
+        return;
+    }
+    result.returnResults(std::string{PrompterWire::replyStatusToken(PrompterWire::PromptReplyStatus::Error)});
+}
+
 uint32_t EnvPrompterService::ProtocolVersion()
 {
     return PrompterWire::kProtocolVersion;

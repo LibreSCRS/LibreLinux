@@ -11,6 +11,7 @@
 // and CardOperationsIntegrationTest covers the run-through.
 
 #include "AllowAllAuthorizer.h" // test support: grants every action
+#include "KeyCardPlugin.h"
 #include "TestAgentCore.h"
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include "BusExporter.h"
@@ -22,6 +23,8 @@
 #include <LibreSCRS/Agent/config/ConfigStore.h>
 #include "dbus/CardObject.h"
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h> // isValidBatchDocumentCount
+#include <LibreSCRS/Agent/operations/LmSeams.h>
+#include <LibreSCRS/Agent/wire/ErrorCode.h>
 #include <LibreSCRS/Agent/operations/OperationManager.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
@@ -46,8 +49,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
@@ -1347,4 +1353,140 @@ TEST(CardObjectOperations, SignDeferringThePackagingTakesTheFormatsDefault)
 
     clientConn->leaveEventLoop();
     serverConn->leaveEventLoop();
+}
+
+// ---- a key whose PIN wants a step first, for a caller kept from PIN steps ----
+//
+// The card wants the PIN changed before the key signs, and the site keeps the
+// caller from changing PINs. The agent offers no preparation: it shows the
+// holder why, raises no dialog that takes a secret, asks the card to change
+// nothing, and the signature ends KeyNotActive.
+
+namespace {
+
+using Testing::CountingPrompter;
+using Testing::DenyManageAuthorizer;
+using Testing::KeyCardPlugin;
+
+// A card object over the key card, composed as production composes it but for
+// the signer, which no case here may reach.
+struct ManageDeniedHost
+{
+    explicit ManageDeniedHost(const char* service)
+        : service(service), serverConn(sdbus::createSessionBusConnection()),
+          der(Testing::mintRsaCertificate("Manage Denied")),
+          plugin(std::make_shared<KeyCardPlugin>(
+              der, KeyCardPlugin::State{.pinState = LibreSCRS::Plugin::PinState::NeedsChange, .pinCanChange = true})),
+          resolver(plugin), prompter(std::make_shared<CountingPrompter>()),
+          core(Testing::makeTestCore(std::string{"cardops-"} +
+                                         ::testing::UnitTest::GetInstance()->current_test_info()->name(),
+                                     resolver, authorizer, prompter)),
+          launcher(core, seams())
+    {
+        core.operationManager().setSessionFactoryForTest(
+            [](const std::string& r)
+                -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+                return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
+            });
+        serverConn->requestName(sdbus::ServiceName{service});
+        card = std::make_unique<CardObject>(*serverConn, sdbus::ObjectPath{kCardPath}, kPkiBit,
+                                            sdbus::ObjectPath{kReaderPath}, core, launcher, CardHost::cardDeps());
+        serverConn->enterEventLoopAsync();
+        clientConn = sdbus::createSessionBusConnection();
+        clientConn->enterEventLoopAsync();
+        proxy = sdbus::createProxy(*clientConn, sdbus::ServiceName{service}, sdbus::ObjectPath{kCardPath});
+    }
+    ~ManageDeniedHost()
+    {
+        clientConn->leaveEventLoop();
+        serverConn->leaveEventLoop();
+    }
+    ManageDeniedHost(const ManageDeniedHost&) = delete;
+    ManageDeniedHost& operator=(const ManageDeniedHost&) = delete;
+
+    static OperationSeams seams()
+    {
+        auto seams = Testing::unusedSeams();
+        seams.credentials = std::make_shared<LmCredentialManager>();
+        return seams;
+    }
+
+    // The ErrorCode the operation at @p path ends with; nullopt if it does not
+    // complete within 5 s.
+    [[nodiscard]] std::optional<std::uint32_t> awaitErrorCode(const sdbus::ObjectPath& path)
+    {
+        auto op = sdbus::createProxy(*clientConn, sdbus::ServiceName{service}, path);
+        const auto property = [&](const char* name) {
+            sdbus::Variant value;
+            op->callMethod("Get")
+                .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.Properties"})
+                .withArguments(std::string{"org.librescrs.Agent.Operation1"}, std::string{name})
+                .storeResultsTo(value);
+            return value;
+        };
+        for (const auto deadline = std::chrono::steady_clock::now() + 5s; std::chrono::steady_clock::now() < deadline;
+             std::this_thread::sleep_for(20ms)) {
+            if (property("Completed").get<bool>()) {
+                return property("ErrorCode").get<std::uint32_t>();
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::string service;
+    // Outlives the core: the operations the core keeps unregister from it.
+    std::shared_ptr<sdbus::IConnection> serverConn;
+    std::vector<std::uint8_t> der;
+    std::shared_ptr<KeyCardPlugin> plugin;
+    Testing::OnePluginResolver resolver;
+    DenyManageAuthorizer authorizer;
+    std::shared_ptr<CountingPrompter> prompter;
+    AgentCore core;
+    OperationLauncher launcher;
+    std::unique_ptr<CardObject> card;
+    std::shared_ptr<sdbus::IConnection> clientConn;
+    std::unique_ptr<sdbus::IProxy> proxy;
+};
+
+constexpr std::uint32_t kKeyNotActive = static_cast<std::uint32_t>(ErrorCode::KeyNotActive);
+
+} // namespace
+
+TEST(CardObjectOperations, SignWithManageDeniedOffersNoPreparation)
+{
+    ManageDeniedHost host("org.librescrs.Agent.Test.SignManageDenied");
+    ASSERT_FALSE(host.der.empty());
+
+    const int fd = makeInputMemfd(std::string_view{"\x30\x82\x01\x00", 4});
+    ASSERT_GE(fd, 0);
+    sdbus::ObjectPath opPath;
+    host.proxy->callMethod("Sign")
+        .onInterface(sdbus::InterfaceName{kCard1Iface})
+        .withArguments(Testing::certIdOf(host.der), sdbus::UnixFd{fd}, std::map<std::string, sdbus::Variant>{})
+        .storeResultsTo(opPath);
+    ::close(fd);
+
+    EXPECT_EQ(host.awaitErrorCode(opPath), std::optional{kKeyNotActive});
+    EXPECT_EQ(host.prompter->notices(),
+              std::vector<LibreSCRS::PrompterWire::NoticeKind>{LibreSCRS::PrompterWire::NoticeKind::PinNeedsChange});
+    EXPECT_EQ(host.prompter->secretDialogs(), 0);
+    EXPECT_EQ(host.plugin->mutations(), 0);
+}
+
+TEST(CardObjectOperations, SignBatchWithManageDeniedOffersNoPreparation)
+{
+    ManageDeniedHost host("org.librescrs.Agent.Test.SignBatchManageDenied");
+    ASSERT_FALSE(host.der.empty());
+
+    const auto docs = makeDocuments(2);
+    const auto opPath = callSignBatch(*host.proxy, docs, {}, Testing::certIdOf(host.der));
+    for (const auto& [name, fd] : docs) {
+        ::close(fd);
+    }
+
+    EXPECT_EQ(host.awaitErrorCode(opPath), std::optional{kKeyNotActive});
+    EXPECT_EQ(host.prompter->notices(),
+              std::vector<LibreSCRS::PrompterWire::NoticeKind>{LibreSCRS::PrompterWire::NoticeKind::PinNeedsChange});
+    EXPECT_EQ(host.prompter->secretDialogs(), 0);
+    EXPECT_EQ(host.plugin->mutations(), 0);
 }

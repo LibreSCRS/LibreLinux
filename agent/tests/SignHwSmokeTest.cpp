@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// Hardware smoke for the agent's signing core (LmCertificateReader + LmSigner +
-// SigningEngineProvider) against real cards. SKIPPED unless LIBRESCRS_HW=1, so
+// Hardware smoke for the agent's signing core (the card view, LmCertificateReader
+// and SignFlow over LmSigner + SigningEngineProvider) against real cards. SKIPPED unless LIBRESCRS_HW=1, so
 // CI/dev runs without a reader are unaffected.
 //
 // CREDENTIAL SAFETY: PINs/CAN come ONLY from the
@@ -24,7 +24,13 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/LmSeams.h>
+#include <LibreSCRS/Agent/operations/PromptSerializer.h>
+#include <LibreSCRS/Agent/operations/SignFlow.h>
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
+#include <LibreSCRS/Agent/backend/PrompterClientBase.h>
+#include <LibreSCRS/Agent/cache/AttemptContext.h>
+#include <LibreSCRS/Agent/cache/CredentialCache.h>
+#include <LibreSCRS/Agent/wire/ErrorCode.h>
 #include <LibreSCRS/Agent/config/ConfigStore.h>
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
@@ -43,9 +49,12 @@
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -197,6 +206,19 @@ LibreSCRS::Auth::CredentialProvider envProvider()
     };
 }
 
+// envProvider() without the signing PIN: the channel secrets only, for a case
+// that must never present a PIN.
+LibreSCRS::Auth::CredentialProvider channelOnlyProvider()
+{
+    auto inner = envProvider();
+    return [inner](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
+        if (req.purpose() == LibreSCRS::Auth::Purpose::Signing) {
+            return LibreSCRS::Auth::CredentialResult::error(LibreSCRS::LocalizedText{});
+        }
+        return inner(req);
+    };
+}
+
 // Per-purpose prompt tallies, observed by the shared-session test after the run.
 struct CredCounts
 {
@@ -226,7 +248,179 @@ LibreSCRS::Auth::CredentialProvider countingProvider(CredCounts& counts)
     };
 }
 
+// The certificates @p candidates list on @p session, as the agent reads them:
+// through the card view.
+CertReadOutcome readCertificates(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                 const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials)
+{
+    LmCardViewSource views;
+    const auto view = views.read(session, candidates, std::move(credentials), LibreSCRS::CancelToken{});
+    if (!view) {
+        return {};
+    }
+    LmCertificateReader reader;
+    return reader.read(*view);
+}
+
+// The prompter a sign through the agent asks for its secrets: answers from the
+// environment, as envProvider() does, and tallies what it was asked. The PIN is
+// handed out ONCE: a flow that asks again after a refusal gets a cancellation,
+// so a wrong PIN is never presented twice.
+class EnvPrompter final : public PrompterClientBase
+{
+public:
+    // @p readsEnvironment false: every ask is answered with a cancellation and
+    // no variable is read (the guard's own test).
+    explicit EnvPrompter(CredCounts* counts = nullptr, bool readsEnvironment = true)
+        : m_counts(counts), m_readsEnvironment(readsEnvironment)
+    {}
+
+    PromptResult requestPin(const PromptOptions&) override
+    {
+        if (m_counts != nullptr) {
+            ++m_counts->pin;
+        }
+        if (m_pinAsked++ > 0 || !m_readsEnvironment) {
+            return PromptResult{PromptStatus::Cancelled, {}, {}};
+        }
+        return answer("LIBRESCRS_SIGN_PIN");
+    }
+    PromptResult requestCan(const PromptOptions&) override
+    {
+        if (m_counts != nullptr) {
+            ++m_counts->can;
+        }
+        return answer("LIBRESCRS_CAN");
+    }
+    PromptResult requestMrz(const PromptOptions&) override
+    {
+        if (m_counts != nullptr) {
+            ++m_counts->mrz;
+        }
+        return answer("LIBRESCRS_MRZ");
+    }
+    [[nodiscard]] int pinAsked() const noexcept
+    {
+        return m_pinAsked;
+    }
+
+private:
+    static PromptResult answer(const char* name)
+    {
+        const auto value = env(name);
+        if (!value) {
+            return PromptResult{PromptStatus::Cancelled, {}, {}};
+        }
+        PromptResult result;
+        result.status = PromptStatus::Ok;
+        result.secret.emplace(*value);
+        return result;
+    }
+
+    CredCounts* m_counts;
+    bool m_readsEnvironment;
+    int m_pinAsked = 0;
+};
+
+class NoPhases final : public OperationPhaseSink
+{
+public:
+    void setPhase(std::uint32_t) noexcept override {}
+};
+
+// A holder over the session the test already opened, resolving to
+// @p candidates: the sign runs on the same session as the reads before it.
+std::unique_ptr<CardSessionHolder> holderOver(const std::string& readerName,
+                                              std::shared_ptr<LibreSCRS::SmartCard::CardSession> session,
+                                              CandidateList candidates)
+{
+    SessionFactory factory = [session](const std::string&)
+        -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+        return session;
+    };
+    CandidateResolver resolver = [candidates = std::move(candidates)](std::span<const std::uint8_t>,
+                                                                      LibreSCRS::SmartCard::CardSession&) {
+        return candidates;
+    };
+    return std::make_unique<CardSessionHolder>(readerName, std::move(factory), std::move(resolver));
+}
+
+// One signature the way the agent makes it: SignFlow resolves the key the
+// certificate names, asks @p prompter for the secrets, and signs with LmSigner.
+// The smoke never changes a PIN: a key whose PIN wants a step first is not
+// signed with.
+SignFlow::Result signThroughFlow(CardSessionHolder& holder, const std::string& readerName,
+                                 SigningEngineProvider& engine, SignParams params, PrompterClientBase& prompter)
+{
+    LmCardViewSource cardViews;
+    LmSigner signer{engine};
+    LmCredentialManager credentials;
+    PromptSerializer serializer;
+    CredentialCache cache;
+    NoPhases phases;
+    SignFlowDeps deps{
+        .holder = holder,
+        .cardViews = cardViews,
+        .signer = signer,
+        .credentialManager = credentials,
+        .prompter = prompter,
+        .serializer = serializer,
+        .cache = cache,
+        .phaseSink = phases,
+        .cardKey = readerName,
+        .requester = "hw-smoke",
+        .params = std::move(params),
+        .token = LibreSCRS::CancelToken{},
+        .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
+        .mayManageCredentials = [] { return false; },
+        .cardChanged = [] {},
+        .listing = [] { return std::optional<CredentialSnapshot>{}; },
+    };
+    return SignFlow{std::move(deps)}.run();
+}
+
+// The card refused the PIN, or the PIN is blocked: never present it again.
+bool pinRefused(const SignFlow::Result& result)
+{
+    return result.outcome == FlowOutcome::Error &&
+           (result.code == ErrorCode::CredentialWrong || result.code == ErrorCode::CredentialBlocked ||
+            result.code == ErrorCode::AuthFailed);
+}
+
+// A PIN was spent and bought no signature, or was asked for more than once:
+// stop presenting it. Strict on purpose -- each case spends real card retries,
+// and a re-ask is never assumed not to happen.
+bool pinSpent(const EnvPrompter& prompter, const SignFlow::Result& result)
+{
+    return prompter.pinAsked() > 1 || (prompter.pinAsked() > 0 && result.outcome != FlowOutcome::Ok) ||
+           pinRefused(result);
+}
+
 } // namespace
+
+// The guard itself, on no card: the prompter is asked as a flow would ask it,
+// and reads no secret from the environment.
+TEST(SignHwSmokeGuard, APinSpentWithoutASignatureOrAskedTwiceStopsTheRun)
+{
+    SignFlow::Result ok;
+    ok.outcome = FlowOutcome::Ok;
+    SignFlow::Result failed;
+    failed.outcome = FlowOutcome::Error;
+    failed.code = ErrorCode::SigningEngineError;
+
+    EnvPrompter untouched{nullptr, false};
+    EXPECT_FALSE(pinSpent(untouched, failed)) << "no PIN was asked: nothing was spent";
+
+    EnvPrompter once{nullptr, false};
+    static_cast<void>(once.requestPin({}));
+    EXPECT_FALSE(pinSpent(once, ok)) << "one PIN, one signature";
+    EXPECT_TRUE(pinSpent(once, failed)) << "one PIN and no signature";
+
+    EnvPrompter twice{nullptr, false};
+    static_cast<void>(twice.requestPin({}));
+    static_cast<void>(twice.requestPin({}));
+    EXPECT_TRUE(pinSpent(twice, ok)) << "a second ask, whatever came of it";
+}
 
 // ---- PROBE: detect candidates without any credential provider (no PACE) ----
 
@@ -288,8 +482,7 @@ TEST(SignHwSmokeCertRead, EnumerateAndReadCertificates)
             if (!cand) {
                 continue;
             }
-            LmCertificateReader reader{};
-            auto out = reader.read(*c.session, CandidateList{cand}, LibreSCRS::CancelToken{});
+            auto out = readCertificates(c.session, CandidateList{cand}, envProvider());
             std::printf("    plugin=%-10s caps=0x%x preReadAuth=%d -> status=%d certs=%zu %s\n",
                         cand->pluginId().c_str(), static_cast<unsigned>(cand->capabilities()),
                         static_cast<int>(cand->preReadAuth(*c.session)), static_cast<int>(out.status), out.certs.size(),
@@ -314,10 +507,10 @@ TEST(SignHwSmokeSign, SignFirstSigningCapableCert)
     if (!hwEnabled()) {
         GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
     }
+    SKIP_IF_PIN_FAILED(); // before any PIN is even read
     if (!env("LIBRESCRS_SIGN_PIN")) {
         GTEST_SKIP() << "set LIBRESCRS_SIGN_PIN to attempt a signature (PIN-free cert-read runs without it)";
     }
-    SKIP_IF_PIN_FAILED();
     // Target exactly ONE reader (substring match) so a single env PIN is presented
     // to the intended card only — cards have different PINs, and a wrong PIN is
     // irreversible. Required: LIBRESCRS_SIGN_READER.
@@ -352,8 +545,7 @@ TEST(SignHwSmokeSign, SignFirstSigningCapableCert)
         if (!cand) {
             continue;
         }
-        LmCertificateReader reader{};
-        auto certs = reader.read(*session, CandidateList{cand}, LibreSCRS::CancelToken{});
+        auto certs = readCertificates(session, CandidateList{cand}, envProvider());
         if (certs.status != CertReadOutcome::Status::Ok) {
             continue;
         }
@@ -386,16 +578,19 @@ TEST(SignHwSmokeSign, SignFirstSigningCapableCert)
     params.allowExpired = true; // test cert may be expired; B-B honours consent
     params.displayName = "hw-smoke";
 
-    LmSigner signer{engine};
-    auto outcome = signer.sign(session, params, CandidateList{signPlugin}, envProvider(), LibreSCRS::CancelToken{});
-    std::printf("  sign status=%d bytes=%zu msg=%s\n", static_cast<int>(outcome.status),
-                outcome.signedDocumentBytes.size(), outcome.msgFallback.c_str());
+    EnvPrompter prompter;
+    const auto holder = holderOver(readerName, session, CandidateList{signPlugin});
+    auto outcome = signThroughFlow(*holder, readerName, engine, params, prompter);
+    std::printf("  sign outcome=%d code=%u bytes=%zu msg=%s\n", static_cast<int>(outcome.outcome),
+                static_cast<unsigned>(outcome.code), outcome.signedDocumentBytes.size(), outcome.msgFallback.c_str());
 
-    if (outcome.status == SignOutcome::Status::AuthFailed || outcome.status == SignOutcome::Status::CardBlocked) {
+    if (pinSpent(prompter, outcome)) {
         g_pinFailed = true; // do not present a PIN again this run
+    }
+    if (pinRefused(outcome)) {
         FAIL() << "signing PIN rejected on " << readerName << " — ABORTING (counter preserved)";
     }
-    EXPECT_EQ(outcome.status, SignOutcome::Status::Ok) << "sign failed: " << outcome.msgFallback;
+    EXPECT_EQ(outcome.outcome, FlowOutcome::Ok) << "sign failed: " << outcome.msgFallback;
     EXPECT_FALSE(outcome.signedDocumentBytes.empty());
 }
 
@@ -435,11 +630,11 @@ TEST(SignHwSmokeSign, SignRsaPssOverADigestVerifiesWithTheSaltPinned)
     if (!hwEnabled()) {
         GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
     }
+    SKIP_IF_PIN_FAILED(); // before any PIN is even read
     const auto pin = env("LIBRESCRS_SIGN_PIN");
     if (!pin) {
         GTEST_SKIP() << "set LIBRESCRS_SIGN_PIN to attempt a signature (PIN-free cert-read runs without it)";
     }
-    SKIP_IF_PIN_FAILED();
     const auto target = env("LIBRESCRS_SIGN_READER");
     ASSERT_TRUE(target.has_value()) << "set LIBRESCRS_SIGN_READER (reader-name substring) to pick the card to sign";
 
@@ -465,14 +660,24 @@ TEST(SignHwSmokeSign, SignRsaPssOverADigestVerifiesWithTheSaltPinned)
     // is presented to find it.
     std::shared_ptr<LibreSCRS::Plugin::CardPlugin> signPlugin;
     LibreSCRS::Plugin::CertificateData signCert;
+    LibreSCRS::Plugin::KeyData signKey;
     for (const auto& cand : svc->findAllCandidates(atr, *session)) {
         if (!cand) {
             continue;
         }
-        for (auto& cert : cand->readCertificates(*session)) {
-            if (cert.canSignPss && cert.keyFID.has_value()) {
+        const auto certs = cand->readCertificates(*session);
+        for (const auto& key : cand->readKeys(*session)) {
+            if (!key.canSignPss || !key.pin) {
+                continue;
+            }
+            const auto cert = std::ranges::find_if(certs, [&](const LibreSCRS::Plugin::CertificateData& c) {
+                return c.key == key.id && (c.pairing == LibreSCRS::Plugin::Pairing::Proven ||
+                                           c.pairing == LibreSCRS::Plugin::Pairing::CardDeclared);
+            });
+            if (cert != certs.end()) {
                 signPlugin = cand;
-                signCert = std::move(cert);
+                signCert = *cert;
+                signKey = key;
                 break;
             }
         }
@@ -501,9 +706,10 @@ TEST(SignHwSmokeSign, SignRsaPssOverADigestVerifiesWithTheSaltPinned)
     LibreSCRS::Plugin::SignResult signed256;
     {
         // The PIN lives in the plugin for this one signature and no longer.
-        const LibreSCRS::Plugin::ScopedPinDeposit deposit{*signPlugin, *session, LibreSCRS::Secure::String{*pin}};
-        signed256 = signPlugin->sign(*session, *signCert.keyFID, digest,
-                                     LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256, LibreSCRS::CancelToken{});
+        const LibreSCRS::Plugin::ScopedPinDeposit deposit{*signPlugin, *session, *signKey.pin,
+                                                          LibreSCRS::Secure::String{*pin}};
+        signed256 = signPlugin->sign(*session, signKey.id, digest, LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256,
+                                     LibreSCRS::CancelToken{});
     }
     std::printf("  sign outcome=%d bytes=%zu\n", static_cast<int>(signed256.outcome), signed256.signature.size());
     if (!signed256.ok()) {
@@ -536,6 +742,7 @@ TEST(SignHwSmokeSign, SignBaselineTWithRealTsa)
     if (!hwEnabled()) {
         GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
     }
+    SKIP_IF_PIN_FAILED(); // before any PIN is even read
     if (!env("LIBRESCRS_SIGN_PIN")) {
         GTEST_SKIP() << "set LIBRESCRS_SIGN_PIN to attempt a signature";
     }
@@ -543,7 +750,6 @@ TEST(SignHwSmokeSign, SignBaselineTWithRealTsa)
     if (!tsaUrl) {
         GTEST_SKIP() << "set LIBRESCRS_TSA_URL (an RFC-3161 endpoint) to exercise B-T timestamping";
     }
-    SKIP_IF_PIN_FAILED();
     const auto target = env("LIBRESCRS_SIGN_READER");
     ASSERT_TRUE(target.has_value()) << "set LIBRESCRS_SIGN_READER (reader-name substring) to pick the card to sign";
 
@@ -571,8 +777,7 @@ TEST(SignHwSmokeSign, SignBaselineTWithRealTsa)
         if (!cand) {
             continue;
         }
-        LmCertificateReader reader{};
-        auto certs = reader.read(*session, CandidateList{cand}, LibreSCRS::CancelToken{});
+        auto certs = readCertificates(session, CandidateList{cand}, envProvider());
         if (certs.status != CertReadOutcome::Status::Ok) {
             continue;
         }
@@ -608,17 +813,20 @@ TEST(SignHwSmokeSign, SignBaselineTWithRealTsa)
     params.allowExpired = false; // the qualified family hard-blocks an expired cert
     params.displayName = "hw-smoke-bt";
 
-    LmSigner signer{engine};
-    auto outcome = signer.sign(session, params, CandidateList{signPlugin}, envProvider(), LibreSCRS::CancelToken{});
-    std::printf("  sign-bt status=%d bytes=%zu resolvedLevel=%s tsaUsed=%d msg=%s\n", static_cast<int>(outcome.status),
-                outcome.signedDocumentBytes.size(), outcome.resolvedLevel.c_str(), outcome.tsaUsed ? 1 : 0,
-                outcome.msgFallback.c_str());
+    EnvPrompter prompter;
+    const auto holder = holderOver(readerName, session, CandidateList{signPlugin});
+    auto outcome = signThroughFlow(*holder, readerName, engine, params, prompter);
+    std::printf("  sign-bt outcome=%d bytes=%zu resolvedLevel=%s tsaUsed=%d msg=%s\n",
+                static_cast<int>(outcome.outcome), outcome.signedDocumentBytes.size(), outcome.resolvedLevel.c_str(),
+                outcome.tsaUsed ? 1 : 0, outcome.msgFallback.c_str());
 
-    if (outcome.status == SignOutcome::Status::AuthFailed || outcome.status == SignOutcome::Status::CardBlocked) {
-        g_pinFailed = true;
+    if (pinSpent(prompter, outcome)) {
+        g_pinFailed = true; // do not present a PIN again this run
+    }
+    if (pinRefused(outcome)) {
         FAIL() << "signing PIN rejected on " << readerName << " — ABORTING (counter preserved)";
     }
-    EXPECT_EQ(outcome.status, SignOutcome::Status::Ok) << "B-T sign failed: " << outcome.msgFallback;
+    EXPECT_EQ(outcome.outcome, FlowOutcome::Ok) << "B-T sign failed: " << outcome.msgFallback;
     EXPECT_FALSE(outcome.signedDocumentBytes.empty());
     EXPECT_EQ(outcome.resolvedLevel, "b-t");
     EXPECT_TRUE(outcome.tsaUsed) << "a successful B-T sign with a configured TSA reports tsaUsed";
@@ -642,6 +850,7 @@ TEST(SignHwSmokeSign, SignBaselineLtWithTrustedList)
     if (!hwEnabled()) {
         GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
     }
+    SKIP_IF_PIN_FAILED(); // before any PIN is even read
     if (!env("LIBRESCRS_SIGN_PIN")) {
         GTEST_SKIP() << "set LIBRESCRS_SIGN_PIN to attempt a signature";
     }
@@ -649,7 +858,6 @@ TEST(SignHwSmokeSign, SignBaselineLtWithTrustedList)
     if (!tsaUrl) {
         GTEST_SKIP() << "set LIBRESCRS_TSA_URL (B-LT carries a B-T timestamp)";
     }
-    SKIP_IF_PIN_FAILED();
     const auto target = env("LIBRESCRS_SIGN_READER");
     ASSERT_TRUE(target.has_value()) << "set LIBRESCRS_SIGN_READER (reader-name substring) to pick the card to sign";
 
@@ -677,8 +885,7 @@ TEST(SignHwSmokeSign, SignBaselineLtWithTrustedList)
         if (!cand) {
             continue;
         }
-        LmCertificateReader reader{};
-        auto certs = reader.read(*session, CandidateList{cand}, LibreSCRS::CancelToken{});
+        auto certs = readCertificates(session, CandidateList{cand}, envProvider());
         if (certs.status != CertReadOutcome::Status::Ok) {
             continue;
         }
@@ -718,16 +925,19 @@ TEST(SignHwSmokeSign, SignBaselineLtWithTrustedList)
     params.allowExpired = false;
     params.displayName = "hw-smoke-blt";
 
-    LmSigner signer{engine};
-    auto outcome = signer.sign(session, params, CandidateList{signPlugin}, envProvider(), LibreSCRS::CancelToken{});
-    std::printf("  sign-blt status=%d bytes=%zu resolvedLevel=%s msg=%s\n", static_cast<int>(outcome.status),
+    EnvPrompter prompter;
+    const auto holder = holderOver(readerName, session, CandidateList{signPlugin});
+    auto outcome = signThroughFlow(*holder, readerName, engine, params, prompter);
+    std::printf("  sign-blt outcome=%d bytes=%zu resolvedLevel=%s msg=%s\n", static_cast<int>(outcome.outcome),
                 outcome.signedDocumentBytes.size(), outcome.resolvedLevel.c_str(), outcome.msgFallback.c_str());
 
-    if (outcome.status == SignOutcome::Status::AuthFailed || outcome.status == SignOutcome::Status::CardBlocked) {
-        g_pinFailed = true;
+    if (pinSpent(prompter, outcome)) {
+        g_pinFailed = true; // do not present a PIN again this run
+    }
+    if (pinRefused(outcome)) {
         FAIL() << "signing PIN rejected on " << readerName << " — ABORTING (counter preserved)";
     }
-    if (outcome.status != SignOutcome::Status::Ok) {
+    if (outcome.outcome != FlowOutcome::Ok) {
         // Fail-closed: the card's issuing CA is not in the configured TL, or the
         // leaf's revocation was unreachable. Correct for a test card; not a defect.
         GTEST_SKIP() << "B-LT not produced (fail-closed / network): " << outcome.msgFallback;
@@ -751,6 +961,7 @@ TEST(SignHwSmokeSign, SignBaselineTExpiredCertIsHardBlockedBeforePin)
     if (!hwEnabled()) {
         GTEST_SKIP() << "set LIBRESCRS_HW=1 to run hardware smoke";
     }
+    SKIP_IF_PIN_FAILED(); // before any PIN is even read
     const auto target = env("LIBRESCRS_EXPIRED_SIGN_READER");
     if (!target) {
         GTEST_SKIP() << "set LIBRESCRS_EXPIRED_SIGN_READER (a card with an EXPIRED signing cert) to exercise the "
@@ -776,7 +987,7 @@ TEST(SignHwSmokeSign, SignBaselineTExpiredCertIsHardBlockedBeforePin)
     auto opened = LibreSCRS::SmartCard::CardSession::open(readerName);
     ASSERT_TRUE(opened.has_value());
     auto session = std::make_shared<LibreSCRS::SmartCard::CardSession>(std::move(*opened));
-    session->setCredentialProvider(envProvider());
+    session->setCredentialProvider(channelOnlyProvider());
     const auto atr = session->atr();
 
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> signPlugin;
@@ -785,8 +996,7 @@ TEST(SignHwSmokeSign, SignBaselineTExpiredCertIsHardBlockedBeforePin)
         if (!cand) {
             continue;
         }
-        LmCertificateReader reader{};
-        auto certs = reader.read(*session, CandidateList{cand}, LibreSCRS::CancelToken{});
+        auto certs = readCertificates(session, CandidateList{cand}, channelOnlyProvider());
         if (certs.status != CertReadOutcome::Status::Ok) {
             continue;
         }
@@ -817,12 +1027,19 @@ TEST(SignHwSmokeSign, SignBaselineTExpiredCertIsHardBlockedBeforePin)
     params.allowExpired = true; // the qualified family must IGNORE this
     params.displayName = "hw-smoke-bt-expired";
 
-    LmSigner signer{engine};
-    auto outcome = signer.sign(session, params, CandidateList{signPlugin}, envProvider(), LibreSCRS::CancelToken{});
-    std::printf("\n[sign-bt-expired] reader=%s status=%d msg=%s\n", readerName.c_str(),
-                static_cast<int>(outcome.status), outcome.msgFallback.c_str());
+    // Never hands out a PIN: this signature must be refused before one is
+    // asked, and pinAsked() still says if it was.
+    EnvPrompter prompter{nullptr, false};
+    const auto holder = holderOver(readerName, session, CandidateList{signPlugin});
+    auto outcome = signThroughFlow(*holder, readerName, engine, params, prompter);
+    std::printf("\n[sign-bt-expired] reader=%s status=%d msg=%s\n", readerName.c_str(), static_cast<int>(outcome.code),
+                outcome.msgFallback.c_str());
     // Hard block BEFORE any PIN: a wrong PIN was never presented (no lockout risk).
-    EXPECT_EQ(outcome.status, SignOutcome::Status::CertExpiredBlocked)
+    if (pinSpent(prompter, outcome)) {
+        g_pinFailed = true; // do not present a PIN again this run
+    }
+    EXPECT_EQ(prompter.pinAsked(), 0) << "no PIN may be asked for a signature that is refused";
+    EXPECT_EQ(outcome.code, ErrorCode::CertExpiredBlocked)
         << "a b-t sign over an expired cert must be hard-blocked, never timestamped";
     EXPECT_TRUE(outcome.signedDocumentBytes.empty());
     EXPECT_FALSE(outcome.tsaUsed);
@@ -899,8 +1116,7 @@ TEST(SignHwSmokeSign, OneSessionMultiOpSharedPace)
     std::printf("\n[shared] reader=%s op1-identity status=%d\n", readerName.c_str(), static_cast<int>(idOut.status));
 
     // --- Op 2: cert read (must find a signing-capable cert on the SAME session) ---
-    LmCertificateReader certReader{};
-    auto certOut = certReader.read(*acq->session, pkiCandidates(acq->candidates), LibreSCRS::CancelToken{});
+    auto certOut = readCertificates(acq->session, pkiCandidates(acq->candidates), countingProvider(counts));
     std::optional<std::string> certId;
     for (const auto& cert : certOut.certs) {
         if (cert.signingCapable) {
@@ -913,7 +1129,7 @@ TEST(SignHwSmokeSign, OneSessionMultiOpSharedPace)
     ASSERT_TRUE(certId.has_value()) << "no signing-capable cert on reader " << readerName;
 
     // --- Op 3: sign (PIN-gated; one attempt; abort on auth failure) ---
-    SignOutcome signOut;
+    SignFlow::Result signOut;
     bool signAttempted = false;
     if (env("LIBRESCRS_SIGN_PIN") && !g_pinFailed) {
         signAttempted = true;
@@ -930,17 +1146,20 @@ TEST(SignHwSmokeSign, OneSessionMultiOpSharedPace)
         params.allowExpired = true;
         params.displayName = "hw-smoke-shared";
 
-        LmSigner signer{engine};
-        signOut = signer.sign(acq->session, params, signingCandidates(acq->candidates), countingProvider(counts),
-                              LibreSCRS::CancelToken{});
-        std::printf("[shared] op3-sign status=%d bytes=%zu msg=%s\n", static_cast<int>(signOut.status),
-                    signOut.signedDocumentBytes.size(), signOut.msgFallback.c_str());
-        if (signOut.status == SignOutcome::Status::AuthFailed || signOut.status == SignOutcome::Status::CardBlocked) {
+        // The same holder: the flow acquires the session the reads used.
+        EnvPrompter prompter{&counts};
+        signOut = signThroughFlow(holder, readerName, engine, params, prompter);
+        std::printf("[shared] op3-sign outcome=%d code=%u bytes=%zu msg=%s\n", static_cast<int>(signOut.outcome),
+                    static_cast<unsigned>(signOut.code), signOut.signedDocumentBytes.size(),
+                    signOut.msgFallback.c_str());
+        if (pinSpent(prompter, signOut)) {
             g_pinFailed = true; // never present this PIN again this run
+        }
+        if (pinRefused(signOut)) {
             std::printf("[shared] counts: can=%d mrz=%d pin=%d\n", counts.can, counts.mrz, counts.pin);
             FAIL() << "signing PIN rejected on " << readerName << " — ABORTING (counter preserved)";
         }
-        EXPECT_EQ(signOut.status, SignOutcome::Status::Ok) << "sign failed: " << signOut.msgFallback;
+        EXPECT_EQ(signOut.outcome, FlowOutcome::Ok) << "sign failed: " << signOut.msgFallback;
         EXPECT_FALSE(signOut.signedDocumentBytes.empty());
     } else {
         std::printf("[shared] op3-sign SKIPPED (LIBRESCRS_SIGN_PIN unset) — shared-PACE property still asserted\n");

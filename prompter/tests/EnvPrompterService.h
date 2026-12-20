@@ -93,6 +93,10 @@ private:
     // No window is ever raised here, so there is nothing to sweep.
     void Reset() override;
 
+    // No notice is modelled here: every one is answered "error".
+    void ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
+                    std::map<std::string, sdbus::Variant> options) override;
+
     uint32_t ProtocolVersion() override;
 
     // Resolves the in-flight caller's PID and checks it against the expected

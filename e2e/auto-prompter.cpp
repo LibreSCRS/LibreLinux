@@ -248,6 +248,15 @@ private:
         std::fprintf(stderr, "[auto-prompter] Reset (no-op)\n");
     }
 
+    // Notices are not part of what this harness answers: "error", no window.
+    void ShowNotice(sdbus::Result<std::string>&& result, std::string kind,
+                    std::map<std::string, sdbus::Variant> /*options*/) override
+    {
+        std::fprintf(stderr, "[auto-prompter] ShowNotice kind=%s -> error\n", kind.c_str());
+        result.returnResults(std::string{
+            LibreLinux::PrompterWire::replyStatusToken(LibreLinux::PrompterWire::PromptReplyStatus::Error)});
+    }
+
     uint32_t ProtocolVersion() override
     {
         return LibreLinux::PrompterWire::kProtocolVersion;

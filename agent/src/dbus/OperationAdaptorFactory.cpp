@@ -148,13 +148,13 @@ public:
     {}
 
 private:
-    Certificates1Wire GetResult() override
+    std::tuple<Certificates1Wire, Certificates1KeysWire> GetResult() override
     {
-        auto certs = m_resultState ? readStoredResult(*m_resultState) : std::nullopt;
-        if (!certs) {
+        auto listing = m_resultState ? readStoredResult(*m_resultState) : std::nullopt;
+        if (!listing) {
             throwNoResult("no certificates result is available");
         }
-        return buildCertificates1Wire(*certs);
+        return {buildCertificates1Wire(listing->certs), buildCertificates1KeysWire(listing->keys)};
     }
 
     std::shared_ptr<CertificatesResultState> m_resultState;
@@ -180,12 +180,12 @@ public:
     {
         // Certificates1 delivers inline (no memfd seal), so it can never fail
         // closed. Publish-before-emit + fail-open publish: see IdentityChannel.
-        if (const auto* certs = std::get_if<std::vector<CertSnapshot>>(&r)) {
-            if (!publishResult(*m_resultState, *certs)) {
+        if (const auto* listing = std::get_if<CertificateListing>(&r)) {
+            if (!publishResult(*m_resultState, *listing)) {
                 log::warn("CertificatesChannel: recovery-store publish failed; "
                           "a late Certificates1.GetResult will map to Error.NoResult");
             }
-            emitCertificates1Result(m_inner, *certs);
+            emitCertificates1Result(m_inner, *listing);
         }
         return true;
     }
@@ -520,7 +520,7 @@ using CredentialResultDict = std::map<std::string, sdbus::Variant>;
 using CredentialRecordsWire = std::vector<std::map<std::string, sdbus::Variant>>;
 
 // The uniform outcome payload -> a{sv}. "outcome" + "blocked" are always present;
-// retries_left is OMITTED when absent (never a sentinel). The outcome crosses
+// retries_left and pin_state_after are OMITTED when absent (never a sentinel). The outcome crosses
 // as its camelCase STRING token, never an int.
 CredentialResultDict toCredentialResultDict(const CredentialOpResult& op)
 {
@@ -530,12 +530,15 @@ CredentialResultDict toCredentialResultDict(const CredentialOpResult& op)
     if (op.retriesLeft) {
         out.emplace("retries_left", sdbus::Variant{*op.retriesLeft});
     }
+    if (op.pinStateAfter) {
+        out.emplace("pin_state_after", sdbus::Variant{*op.pinStateAfter});
+    }
     return out;
 }
 
 // One credential record -> a{sv}. snake_case keys; the enum-valued fields are
-// already the frozen camelCase tokens (tokenized in the core value mapper). Integer + guidance
-// keys are omitted when absent; boolean keys are always present.
+// already the frozen camelCase tokens (tokenized in the core value mapper). Integer, guidance
+// and unblocked_by keys are omitted when absent; boolean keys and protects are always present.
 std::map<std::string, sdbus::Variant> toCredentialRecordDict(const CredentialRecord& r)
 {
     std::map<std::string, sdbus::Variant> out;
@@ -556,18 +559,24 @@ std::map<std::string, sdbus::Variant> toCredentialRecordDict(const CredentialRec
     out.emplace("can_change", sdbus::Variant{r.canChange});
     out.emplace("unblockable", sdbus::Variant{r.unblockable});
     out.emplace("activatable", sdbus::Variant{r.activatable});
-    out.emplace("key_activation_pending", sdbus::Variant{r.keyActivationPending});
-    out.emplace("key_activatable", sdbus::Variant{r.keyActivatable});
     out.emplace("recovery", sdbus::Variant{r.recovery});
+    std::vector<std::vector<std::uint8_t>> protects;
+    protects.reserve(r.protects.size());
+    for (const auto& key : r.protects) {
+        protects.emplace_back(key.begin(), key.end());
+    }
+    out.emplace("protects", sdbus::Variant{protects});
     const auto emplaceStr = [&out](const char* key, const std::optional<std::string>& v) {
         if (v) {
             out.emplace(key, sdbus::Variant{*v});
         }
     };
+    // Present if and only if the record is offered for an unblock.
+    if (r.unblockable) {
+        emplaceStr("unblocked_by", r.unblockedBy);
+    }
     emplaceStr("blocked_guidance_key", r.blockedGuidanceKey);
     emplaceStr("blocked_guidance_fallback", r.blockedGuidanceFallback);
-    emplaceStr("key_activation_guidance_key", r.keyActivationGuidanceKey);
-    emplaceStr("key_activation_guidance_fallback", r.keyActivationGuidanceFallback);
     return out;
 }
 

@@ -185,6 +185,12 @@ private:
                                std::string{"RequestSecret not scripted in this mock"});
     }
 
+    // This double shows no notice: "error", as a prompter that cannot.
+    void ShowNotice(sdbus::Result<std::string>&& result, std::string, std::map<std::string, sdbus::Variant>) override
+    {
+        result.returnResults(std::string{
+            LibreLinux::PrompterWire::replyStatusToken(LibreLinux::PrompterWire::PromptReplyStatus::Error)});
+    }
     // No window is raised here, so the startup sweep has nothing to do.
     void Reset() override {}
 

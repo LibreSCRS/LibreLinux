@@ -118,7 +118,16 @@ private:
 // and recordLastTsaUrlUsed() at success-exit — the config write past the flow gate.
 // A freed seam would trap on the virtual dispatch + the m_engine deref; a freed
 // engine/config would trap at snapshot()/recordLastTsaUrlUsed().
-class WedgingSignerSeam final : public Signer
+// The flow hands a seam the key it resolved, a type of the agent's own; a
+// test cannot mint one, so the op enters the seam through drive(), a virtual of
+// this test's Signer that runs the same touch sequence sign() would.
+class DrivenSigner : public Signer
+{
+public:
+    [[nodiscard]] virtual SignOutcome drive(LibreSCRS::CancelToken token) = 0;
+};
+
+class WedgingSignerSeam final : public DrivenSigner
 {
 public:
     WedgingSignerSeam(SigningEngineProvider& engine, const Config::ConfigStore& config, Latch& latch,
@@ -126,8 +135,12 @@ public:
         : m_engine(engine), m_config(config), m_latch(latch), m_entered(entered), m_observed(observed)
     {}
 
-    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const CandidateList&,
-                     LibreSCRS::Auth::CredentialProvider, LibreSCRS::CancelToken) override
+    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const ResolvedKey&,
+                     LibreSCRS::Auth::CredentialProvider, LibreSCRS::CancelToken token) override
+    {
+        return drive(token);
+    }
+    SignOutcome drive(LibreSCRS::CancelToken /*token*/) override
     {
         m_entered.fetch_add(1, std::memory_order_acq_rel);
         const int mine = m_marker; // deref of the seam `this`
@@ -156,15 +169,14 @@ private:
 class SignSeamDrivingOp final : public OperationBase
 {
 public:
-    SignSeamDrivingOp(std::unique_ptr<OperationChannel> ch, std::shared_ptr<OperationState> st, Signer& signer)
+    SignSeamDrivingOp(std::unique_ptr<OperationChannel> ch, std::shared_ptr<OperationState> st, DrivenSigner& signer)
         : OperationBase(std::move(ch), std::move(st), []() noexcept {}), m_signer(signer)
     {}
 
 protected:
     void doWork() override
     {
-        static_cast<void>(m_signer.sign(std::shared_ptr<LibreSCRS::SmartCard::CardSession>{}, SignParams{},
-                                        CandidateList{}, LibreSCRS::Auth::CredentialProvider{}, token()));
+        static_cast<void>(m_signer.drive(token()));
         if (shutdownRequested()) {
             return; // teardown: skip the wire completion (as SignOperation does)
         }
@@ -172,7 +184,7 @@ protected:
     }
 
 private:
-    Signer& m_signer;
+    DrivenSigner& m_signer;
 };
 
 } // namespace
@@ -213,7 +225,7 @@ TEST(SignSeamWedgeDrain, AbandonedSignOpKeepsItsSeamEngineAndConfigAliveThroughC
     // The launcher-owned signing seam (OperationSeams::signer): a share the
     // typed op co-owns via keepAlive so an abandoned worker keeps the seam OBJECT
     // alive for its post-unblock vtable dispatch + engine deref.
-    std::shared_ptr<Signer> seam =
+    std::shared_ptr<DrivenSigner> seam =
         std::make_shared<WedgingSignerSeam>(*engine, *config, latch, entered, observedMarker);
 
     {

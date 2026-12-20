@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
 // One way to read a card's certificates through the agent: Card1.ReadCertificates,
-// wait for the operation to end, then Certificates1.GetResult. The module's D-Bus
+// wait for the operation to end, then Certificates1.GetResult (the certificates
+// and the card's key records). The module's D-Bus
 // client and the hardware sign proof (e2e/sign-proof.cpp) both read this way, so
 // a recovery fixed in one cannot be missing from the other.
 //
@@ -58,6 +59,7 @@ struct CertificateRead
     std::uint32_t errorCode = 0;               // Operation1 error code
     std::string message;                       // Finished's fallback text; empty for a read that had already ended
     std::vector<CertResultEntry> certificates; // filled only for an Ok read
+    std::vector<KeyRecordWire> keys;           // the card's key records, filled only for an Ok read
 
     [[nodiscard]] bool ok() const noexcept
     {
@@ -170,7 +172,7 @@ struct CertificateRead
     }
     opProxy->callMethod("GetResult")
         .onInterface(sdbus::InterfaceName{kCertificatesIface})
-        .storeResultsTo(read.certificates);
+        .storeResultsTo(read.certificates, read.keys);
     return read;
 }
 

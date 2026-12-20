@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include "operations/Operation1Adaptor.h"
 
-#include "AgentInterfaceNames.h" // shared service/path/interface names
+#include "AgentInterfaceNames.h"         // shared service/path/interface names
+#include <LibreSCRS/Agent/KeyIdentity.h> // certPairingToken, keyProtectionToken
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include <LibreSCRS/Agent/value/KeyRecord.h>
 #include <LibreSCRS/Logging.h>
 #include "org.librescrs.Agent.Operation.Certificates1_adaptor.h"
 #include "org.librescrs.Agent.Operation.Credentials1_adaptor.h"
@@ -208,18 +210,61 @@ Certificates1Wire buildCertificates1Wire(const std::vector<CertSnapshot>& certs)
                 fmap[f.fieldKey] = Certificates1FieldTuple{f.labelKey, f.labelFallback, sdbus::Variant{f.textValue}};
             }
         }
+        // The key on offer travels only beside a pairing that offers one; an
+        // empty array is "names no key".
+        const bool offers = c.pairing == CertPairing::Proven || c.pairing == CertPairing::CardDeclared;
+        std::vector<std::uint8_t> keyIdentity;
+        if (offers && c.keyIdentity) {
+            keyIdentity.assign(c.keyIdentity->begin(), c.keyIdentity->end());
+        }
         wire.emplace_back(c.certId, c.signingCapable, std::move(fields), c.keyUsageBits, c.ekuOids, c.chainSubjectCns,
                           c.trustStatus, c.alwaysAuthenticate, c.keyId,
-                          std::string{LibreSCRS::Agent::keyTypeToken(c.keyType)}, c.keyBits, c.canDerive);
+                          std::string{LibreSCRS::Agent::keyTypeToken(c.keyType)}, c.keyBits, c.canDerive,
+                          std::string{certPairingToken(c.pairing)}, std::move(keyIdentity));
+    }
+    return wire;
+}
+
+Certificates1KeysWire buildCertificates1KeysWire(const std::vector<KeyRecord>& keys)
+{
+    Certificates1KeysWire wire;
+    wire.reserve(keys.size());
+    for (const auto& k : keys) {
+        std::map<std::string, sdbus::Variant> record;
+        record.emplace("key_identity",
+                       sdbus::Variant{std::vector<std::uint8_t>(k.keyIdentity.begin(), k.keyIdentity.end())});
+        record.emplace("label", sdbus::Variant{k.label});
+        record.emplace("key_type", sdbus::Variant{std::string{keyTypeToken(k.keyType)}});
+        record.emplace("key_bits", sdbus::Variant{k.keyBits});
+        record.emplace("can_sign", sdbus::Variant{k.canSign});
+        record.emplace("can_decipher", sdbus::Variant{k.canDecipher});
+        record.emplace("can_derive", sdbus::Variant{k.canDerive});
+        record.emplace("can_sign_pss", sdbus::Variant{k.canSignPss});
+        record.emplace("always_authenticate", sdbus::Variant{k.alwaysAuthenticate});
+        record.emplace("protection", sdbus::Variant{std::string{keyProtectionToken(k.protection)}});
+        // Present if and only if the key is guarded by a PIN.
+        if (k.protection == KeyProtectionKind::Pin && k.pinId) {
+            record.emplace("pin_id", sdbus::Variant{*k.pinId});
+        }
+        record.emplace("activation_pending", sdbus::Variant{k.activationPending});
+        record.emplace("activatable", sdbus::Variant{k.activatable});
+        if (k.activationGuidanceKey) {
+            record.emplace("activation_guidance_key", sdbus::Variant{*k.activationGuidanceKey});
+        }
+        if (k.activationGuidanceFallback) {
+            record.emplace("activation_guidance_fallback", sdbus::Variant{*k.activationGuidanceFallback});
+        }
+        record.emplace("card_id", sdbus::Variant{k.cardId});
+        wire.push_back(std::move(record));
     }
     return wire;
 }
 
 void emitCertificates1Result(org::librescrs::Agent::Operation::Certificates1_adaptor& sub,
-                             const std::vector<CertSnapshot>& certs) noexcept
+                             const CertificateListing& listing) noexcept
 {
     try {
-        sub.emitResult(buildCertificates1Wire(certs));
+        sub.emitResult(buildCertificates1Wire(listing.certs), buildCertificates1KeysWire(listing.keys));
     } catch (const std::exception& e) {
         log::warnf("Operation1Adaptor: Certificates1.emitResult failed: {}", e.what());
     } catch (...) {

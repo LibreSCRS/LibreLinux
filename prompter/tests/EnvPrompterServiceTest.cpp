@@ -256,3 +256,10 @@ TEST_F(EnvPrompterServiceTest, UnauthorizedCallerGetsUnauthorizedStatus)
     EXPECT_EQ(std::get<0>(result), "unauthorized");
     EXPECT_EQ(readAll(std::get<1>(result).get()), "") << "an unauthorized caller must never receive the env secret";
 }
+
+TEST_F(EnvPrompterServiceTest, ShowNoticeIsGatedOnTheCallerLikeEveryOtherMethod)
+{
+    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "error") << "the agent hears a notice this prompter cannot show";
+    ::setenv(kPeerEnv, "/usr/bin/true", 1); // re-point: our own exe no longer matches
+    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "unauthorized");
+}

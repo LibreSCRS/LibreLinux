@@ -132,11 +132,12 @@ private:
     // as Sign, before any prompt.
     void ManagePin(sdbus::Result<sdbus::ObjectPath>&& result, std::string pinId, std::string verb,
                    std::map<std::string, sdbus::Variant> options) override;
-    void ActivateSigningKey(sdbus::Result<sdbus::ObjectPath>&& result) override;
+    void ActivateSigningKey(sdbus::Result<sdbus::ObjectPath>&& result, std::vector<std::uint8_t> keyIdentity) override;
     sdbus::ObjectPath managePinGranted(const std::string& pinId, const std::string& verb,
                                        const std::map<std::string, sdbus::Variant>& options, const std::string& sender,
                                        const std::string& requester);
-    sdbus::ObjectPath activateSigningKeyGranted(const std::string& sender, const std::string& requester);
+    sdbus::ObjectPath activateSigningKeyGranted(const std::vector<std::uint8_t>& keyIdentity, const std::string& sender,
+                                                const std::string& requester);
     sdbus::ObjectPath ListCredentials() override;
 
     // Launch @p args on this card's reader for the caller of the method being

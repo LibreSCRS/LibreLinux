@@ -120,32 +120,29 @@ private:
     // validates on this (the bus dispatch) thread then hands the card I/O to the
     // per-reader worker and RELEASES the dispatch thread — the worker fulfils the
     // Result on completion. Logout and LoginState stay synchronous (pure lease
-    // bookkeeping), and so does PssCertificates (a look at the agent's record
-    // of the card's last completed read; the card is not touched).
+    // bookkeeping).
     void CertDer(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
                  std::string certId) override;
     // PublicKey answers an RSA key, EcPublicKey an EC key; each replies
     // NotSupported for a key of the other kind (a client picks the method from
-    // Certificates1's keyType).
+    // the key record's key_type). The key methods name the key by identity.
     void PublicKey(sdbus::Result<std::vector<std::uint8_t>, std::vector<std::uint8_t>>&& result,
-                   sdbus::ObjectPath reader, std::string certId) override;
+                   sdbus::ObjectPath reader, std::vector<std::uint8_t> keyIdentity) override;
     void EcPublicKey(sdbus::Result<std::string, std::vector<std::uint8_t>, std::vector<std::uint8_t>>&& result,
-                     sdbus::ObjectPath reader, std::string certId) override;
+                     sdbus::ObjectPath reader, std::vector<std::uint8_t> keyIdentity) override;
     void Login(sdbus::Result<std::uint32_t>&& result, sdbus::ObjectPath reader) override;
     void Logout(const sdbus::ObjectPath& reader) override;
     bool LoginState(const sdbus::ObjectPath& reader) override;
-    // The certIds whose key the agent signs RSA-PSS with. Public data, like
-    // CertDer: no lease and no authorization stand in front of it.
-    std::vector<std::string> PssCertificates(const sdbus::ObjectPath& reader) override;
     // SignRaw and Decrypt run exactly the mechanism @p mech names; a token this
     // surface does not know is refused with InvalidRequest before the broker.
-    void SignRaw(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader, std::string certId,
-                 std::string mech, std::vector<std::uint8_t> input) override;
-    void Decrypt(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader, std::string certId,
-                 std::string mech, std::vector<std::uint8_t> ciphertext) override;
+    void SignRaw(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
+                 std::vector<std::uint8_t> keyIdentity, std::string mech, std::vector<std::uint8_t> input) override;
+    void Decrypt(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
+                 std::vector<std::uint8_t> keyIdentity, std::string mech,
+                 std::vector<std::uint8_t> ciphertext) override;
     // ECDH (CKD_NULL) with the key against the caller's point: the raw secret.
-    void Derive(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader, std::string certId,
-                std::vector<std::uint8_t> point) override;
+    void Derive(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
+                std::vector<std::uint8_t> keyIdentity, std::vector<std::uint8_t> point) override;
 
     // Requesting client's unique D-Bus name from the in-flight message (reuse-
     // immune polkit-subject handle); empty on failure.

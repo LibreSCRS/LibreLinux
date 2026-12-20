@@ -324,6 +324,19 @@ TEST_F(PrompterAuthIntegrationTest, UnauthorizedRequestSecretReturnsZeroByteUnau
         << "no window may be constructed for an unauthorized caller";
 }
 
+// --- ShowNotice behind the same gate -------------------------------------
+
+// A notice is text before the holder: a non-agent caller is refused like a
+// secret request, and the agent itself hears "error" until notices are shown.
+TEST_F(PrompterAuthIntegrationTest, ShowNoticeIsGatedOnTheCallerLikeEveryOtherMethod)
+{
+    ::setenv(kPeerEnv, "/usr/bin/true", 1);
+    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "unauthorized") << "a non-agent caller must be rejected";
+    ::setenv(kPeerEnv, selfExe().string().c_str(), 1);
+    EXPECT_EQ(m_client->ShowNotice("pin_blocked", {}), "error");
+    EXPECT_TRUE(LibreLinux::Prompter::PrompterService::registryForTest().empty()) << "no window for a notice";
+}
+
 // --- Authorized RequestSecret, unrecognized kind --------------------------
 
 TEST_F(PrompterAuthIntegrationTest, AuthorizedRequestSecretUnknownKindReturnsErrorWithEmptyUserMessage)

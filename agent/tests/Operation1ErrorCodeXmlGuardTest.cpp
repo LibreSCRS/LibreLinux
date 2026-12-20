@@ -87,6 +87,8 @@ constexpr const char* wireNameFor(ErrorCode code) noexcept
         return "InvalidDocument";
     case ErrorCode::EntryExpired:
         return "EntryExpired";
+    case ErrorCode::KeyNotActive:
+        return "KeyNotActive";
     }
     return nullptr; // not a taxonomy value (used to probe past the end)
 }

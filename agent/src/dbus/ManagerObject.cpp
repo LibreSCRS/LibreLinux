@@ -305,7 +305,9 @@ std::string ManagerObject::callerLabel() const noexcept
 
 // --- Pkcs11_1 forwarders --------------------------------------------------
 // Each resolves the caller WHILE the in-flight message is current, then
-// delegates to the Pkcs11Broker logic. m_pkcs11 is null only in conformance
+// delegates to the Pkcs11Broker logic. The key methods hand the keyIdentity on
+// as the client sent it: the broker answers one that is not 32 bytes with
+// InvalidInput (InvalidRequest here) before it resolves the card. m_pkcs11 is null only in conformance
 // tests that never call these (a defensive throw keeps them well-defined).
 
 namespace {
@@ -388,13 +390,13 @@ void ManagerObject::CertDer(sdbus::Result<std::vector<std::uint8_t>>&& result, s
 }
 
 void ManagerObject::PublicKey(sdbus::Result<std::vector<std::uint8_t>, std::vector<std::uint8_t>>&& result,
-                              sdbus::ObjectPath reader, std::string certId)
+                              sdbus::ObjectPath reader, std::vector<std::uint8_t> keyIdentity)
 {
     if (!m_pkcs11) {
         failNoPkcs11(std::move(result));
         return;
     }
-    m_pkcs11->publicKey(reader, certId, resolveCaller(callerBusName(), callerLabel()),
+    m_pkcs11->publicKey(reader, keyIdentity, resolveCaller(callerBusName(), callerLabel()),
                         deferConvertedReply<Pkcs11Broker::PublicKey>(
                             std::move(result), [](const Pkcs11Broker::PublicKey& key, auto& r) {
                                 const auto* rsa = std::get_if<Operations::RsaPublicKey>(&key);
@@ -408,13 +410,13 @@ void ManagerObject::PublicKey(sdbus::Result<std::vector<std::uint8_t>, std::vect
 
 void ManagerObject::EcPublicKey(
     sdbus::Result<std::string, std::vector<std::uint8_t>, std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
-    std::string certId)
+    std::vector<std::uint8_t> keyIdentity)
 {
     if (!m_pkcs11) {
         failNoPkcs11(std::move(result));
         return;
     }
-    m_pkcs11->publicKey(reader, certId, resolveCaller(callerBusName(), callerLabel()),
+    m_pkcs11->publicKey(reader, keyIdentity, resolveCaller(callerBusName(), callerLabel()),
                         deferConvertedReply<Pkcs11Broker::PublicKey>(
                             std::move(result), [](const Pkcs11Broker::PublicKey& key, auto& r) {
                                 const auto* ec = std::get_if<Operations::EcPublicKey>(&key);
@@ -452,23 +454,8 @@ bool ManagerObject::LoginState(const sdbus::ObjectPath& reader)
     return m_pkcs11->loginActive(reader, resolveCaller(callerBusName(), callerLabel()));
 }
 
-std::vector<std::string> ManagerObject::PssCertificates(const sdbus::ObjectPath& reader)
-{
-    if (!m_pkcs11) {
-        throw sdbus::Error{sdbus::Error::Name{kErrInternalPkcs11}, "PKCS#11 surface not wired"};
-    }
-    auto certIds = m_pkcs11->pssCertificates(reader, resolveCaller(callerBusName(), callerLabel()));
-    if (!certIds) {
-        // The broker's own refusals, by the names every other method here
-        // gives them: a client tells "no card" from "no read of it on record".
-        throw sdbus::Error{sdbus::Error::Name{syncErrorBusName(toSyncError(certIds.error()))},
-                           "pkcs11 operation failed"};
-    }
-    return std::move(*certIds);
-}
-
 void ManagerObject::SignRaw(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
-                            std::string certId, std::string mech, std::vector<std::uint8_t> input)
+                            std::vector<std::uint8_t> keyIdentity, std::string mech, std::vector<std::uint8_t> input)
 {
     // The caller's exact mechanism; an unknown token is refused before anything
     // else, broker or card.
@@ -481,13 +468,14 @@ void ManagerObject::SignRaw(sdbus::Result<std::vector<std::uint8_t>>&& result, s
         failNoPkcs11(std::move(result));
         return;
     }
-    m_pkcs11->signRaw(reader, certId, *mechanism, MechParamsEmpty{}, input,
+    m_pkcs11->signRaw(reader, keyIdentity, *mechanism, MechParamsEmpty{}, input,
                       resolveCaller(callerBusName(), callerLabel()),
                       deferReply(std::move(result), Pkcs11Broker::CryptoOutcome::CardError));
 }
 
 void ManagerObject::Decrypt(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
-                            std::string certId, std::string mech, std::vector<std::uint8_t> ciphertext)
+                            std::vector<std::uint8_t> keyIdentity, std::string mech,
+                            std::vector<std::uint8_t> ciphertext)
 {
     // The caller's exact mechanism; an unknown token is refused before anything
     // else, broker or card.
@@ -500,20 +488,20 @@ void ManagerObject::Decrypt(sdbus::Result<std::vector<std::uint8_t>>&& result, s
         failNoPkcs11(std::move(result));
         return;
     }
-    m_pkcs11->decrypt(reader, certId, *mechanism, MechParamsEmpty{}, ciphertext,
+    m_pkcs11->decrypt(reader, keyIdentity, *mechanism, MechParamsEmpty{}, ciphertext,
                       resolveCaller(callerBusName(), callerLabel()),
                       deferReply(std::move(result), Pkcs11Broker::CryptoOutcome::CardError));
 }
 
 void ManagerObject::Derive(sdbus::Result<std::vector<std::uint8_t>>&& result, sdbus::ObjectPath reader,
-                           std::string certId, std::vector<std::uint8_t> point)
+                           std::vector<std::uint8_t> keyIdentity, std::vector<std::uint8_t> point)
 {
     if (!m_pkcs11) {
         failNoPkcs11(std::move(result));
         return;
     }
     // ECDH with CKD_NULL and no shared data: the raw secret, the only derivation this surface runs.
-    m_pkcs11->derive(reader, certId,
+    m_pkcs11->derive(reader, keyIdentity,
                      MechParamsEcdh{.peerPublicPoint = std::move(point), .kdf = kEcdhKdfNull, .sharedData = {}},
                      resolveCaller(callerBusName(), callerLabel()),
                      deferReply(std::move(result), Pkcs11Broker::CryptoOutcome::CardError));
