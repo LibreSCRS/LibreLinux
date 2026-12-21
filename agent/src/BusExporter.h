@@ -105,7 +105,7 @@ public:
     // Must be attached before the monitor starts emitting card inserts.
     void attachLoopPoster(std::shared_ptr<EventLoopPoster> poster);
     // True once a loop poster is wired (a real bus + event loop); the frontend
-    // branches its synchronous vs deferred card-publish path on this.
+    // publishes a card already resolved without one, and resolving with one.
     [[nodiscard]] bool hasLoopPoster() const noexcept;
     // Hands out the worker->loop post sink so a worker closure can VALUE-CAPTURE it
     // (rather than dereference a concrete transport pointer off the loop thread).

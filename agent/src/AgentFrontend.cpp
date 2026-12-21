@@ -105,11 +105,11 @@ void AgentFrontend::scheduleCardResolve(const std::string& cardPath, const std::
 {
     if (!m_transport.hasLoopPoster()) {
         // No loop wired: the worker-resolved values could not be marshaled back to
-        // create the CardObject. This is the bus-less unit-test path (and a worker
-        // hop would throw there anyway, since enqueueOnReaderWorker requires the
-        // production bus ctor); materializeCard creates the card synchronously
-        // instead. Production wires the poster before the monitor starts, so a real
-        // card always proceeds through the deferred resolve.
+        // the CardObject. This is the bus-less unit-test path (and a worker hop
+        // would throw there anyway, since enqueueOnReaderWorker requires the
+        // production bus ctor); materializeCard creates the card synchronously,
+        // already resolved, instead. Production wires the poster before the
+        // monitor starts, so a real card is always resolved on the worker.
         return;
     }
     // Obtain the loop-post sink HERE (on the enqueueing thread) and VALUE-CAPTURE it
@@ -161,14 +161,16 @@ void AgentFrontend::rescheduleCardResolve(const std::string& cardPath, const std
 void AgentFrontend::applyCardResolution(const std::string& cardPath, const std::string& readerPath,
                                         const std::string& readerName, const CardProbe& probe)
 {
-    // Event-loop thread (posted by the worker via the loop poster). This is the
-    // deferred publish: the CardObject is CREATED here, with the held-session
-    // capability union + pre-read auth, so the InterfacesAdded snapshot carries the
-    // correct values from the start.
+    // Event-loop thread (posted by the worker via the loop poster). The card has
+    // been on the bus since materializeCard, resolving; this ends that with the
+    // held-session capability union + pre-read auth, in one PropertiesChanged.
     enum class Action { Drop, Retry, Claim };
     Action action = Action::Drop;
     std::chrono::milliseconds retryDelay{0};
     std::string atrHex;
+    // Co-owned, as in applyCardTypeUpdate: a concurrent monitor-thread withdraw
+    // then drops only the map's owner while the update below runs.
+    std::shared_ptr<CardObject> card;
     {
         std::lock_guard lock(m_cardsMutex);
         auto it = m_pendingCards.find(cardPath);
@@ -176,16 +178,18 @@ void AgentFrontend::applyCardResolution(const std::string& cardPath, const std::
             action = Action::Drop; // removed while resolving (or already claimed)
         } else if (const auto wait = m_resolution.retryAfter(probe, it->second.attempts)) {
             // The probe could not open the card and the budget allows another
-            // try. Leave the card pending.
+            // try. The card stays pending, and resolving on the bus.
             action = Action::Retry;
             retryDelay = *wait;
         } else {
-            // Claim for export. Leave the entry in m_pendingCards as the
-            // "still-wanted" marker across the off-lock CardObject construction
-            // (registerAdaptor takes the bus lock, which we keep off m_cardsMutex);
-            // the re-check below erases it only if a withdraw has not dropped it.
+            // Claim: the resolution of this insertion ends here, whatever the
+            // probe learned (a spent budget ends it with nothing).
             action = Action::Claim;
             atrHex = it->second.atrHex;
+            m_pendingCards.erase(it);
+            if (auto cardIt = m_cards.find(cardPath); cardIt != m_cards.end()) {
+                card = cardIt->second;
+            }
         }
     }
     if (action == Action::Drop) {
@@ -195,34 +199,14 @@ void AgentFrontend::applyCardResolution(const std::string& cardPath, const std::
         rescheduleCardResolve(cardPath, readerPath, readerName, retryDelay);
         return;
     }
-    // Build the per-card deps + create the CardObject OUTSIDE m_cardsMutex
-    // (registerAdaptor is a bus call). At most one resolve is ever in flight per
-    // card, so there is no competing claim here.
-    auto deps = buildDepsForCard(cardPath, readerName);
-    deps.preReadAuth = std::string{authMethodName(probe.preReadAuth)};
-    deps.cardType = probe.cardType;
-    deps.atrHex = atrHex;
-    auto card = std::make_shared<CardObject>(*m_connection, sdbus::ObjectPath{cardPath}, probe.capabilities,
-                                             sdbus::ObjectPath{readerPath}, m_core, m_launcher, std::move(deps));
-    std::shared_ptr<CardObject> dyingCard;
-    {
-        std::lock_guard lock(m_cardsMutex);
-        auto it = m_pendingCards.find(cardPath);
-        if (it == m_pendingCards.end()) {
-            // A withdraw dropped the card while we were constructing it: do not
-            // publish a CardObject for a card that is already gone. Destruct it
-            // OUTSIDE the lock (it registered on the bus in its ctor).
-            dyingCard = std::move(card);
-        } else {
-            m_pendingCards.erase(it);
-            m_cards.insert_or_assign(cardPath, std::move(card));
-        }
+    if (!card) {
+        return; // never exported: nothing to resolve
     }
-    if (dyingCard) {
-        dyingCard.reset(); // off-lock teardown (unregisterAdaptor)
-        return;
-    }
-    log::infof("exported card {}", cardPath);
+    // applyResolution emits PropertiesChanged (sd-bus lock), so it runs OUTSIDE
+    // m_cardsMutex, on this loop thread like every method the card serves.
+    card->applyResolution(probe.capabilities, std::string{authMethodName(probe.preReadAuth)}, probe.cardType);
+    card.reset();
+    log::infof("resolved card {}", cardPath);
 
     // Power hold: the policy's verdict over the exporter's presence roster (the
     // same lookup the prompt dialog uses). pcsc-lite writes the interface into
@@ -276,16 +260,17 @@ void AgentFrontend::materializeCard(const CardState& card)
         }
     }
 
+    auto deps = buildDepsForCard(cardPath, readerName);
+    deps.atrHex = card.atrHex;
+
     if (!m_transport.hasLoopPoster()) {
         // Bus-less unit-test path (no loop poster / no production worker bus):
-        // create + export the card synchronously from whatever capability +
-        // pre-read-auth the typed CardState carries (PresenceModel's ATR-only
-        // resolution). A worker hop would throw here, and there is no loop to
-        // marshal a deferred result back onto.
-        auto deps = buildDepsForCard(cardPath, readerName);
+        // create + export the card synchronously, already resolved, from
+        // whatever capability + pre-read-auth the typed CardState carries
+        // (PresenceModel's ATR-only resolution). A worker hop would throw here,
+        // and there is no loop to marshal a deferred result back onto.
         deps.preReadAuth = std::string{authMethodName(card.preReadAuth)};
         deps.cardType = card.cardType;
-        deps.atrHex = card.atrHex;
         auto cardObj = std::make_shared<CardObject>(*m_connection, sdbus::ObjectPath{cardPath}, card.capabilities,
                                                     sdbus::ObjectPath{readerPath}, m_core, m_launcher, std::move(deps));
         {
@@ -296,19 +281,25 @@ void AgentFrontend::materializeCard(const CardState& card)
         return;
     }
 
-    // Deferred publish: the authoritative capabilities AND PreReadAuthMethod
+    // Publish at presence: the authoritative capabilities AND PreReadAuthMethod
     // both need the per-reader worker-HELD session (the sole CardSession
-    // opener) — the AID-probe families (eMRTD / health / pkcs15 / opensc /
-    // eu-vrc) ship empty ATR tables, so PresenceModel's ATR-only resolution
-    // publishes caps=0 for them. Record the card as pending and resolve
-    // caps + pre-read auth on the worker; applyCardResolution then CREATES +
-    // exports the Card1 object on the loop thread with the correct values, so
-    // the InterfacesAdded snapshot is right from the start (no async caps/auth
-    // correction a snapshot-only client would miss).
+    // opener) -- the AID-probe families (eMRTD / health / pkcs15 / opensc /
+    // eu-vrc) ship empty ATR tables, so PresenceModel's ATR-only values mean
+    // nothing for them. Export the Card1 object NOW as resolving, with nothing
+    // known (Capabilities 0, so every method refuses), and resolve caps +
+    // pre-read auth on the worker; applyCardResolution then publishes them in
+    // one PropertiesChanged on the loop thread. A client must follow that
+    // signal (or Resolution), not judge the card from the InterfacesAdded
+    // snapshot. The pending entry marks "resolution in progress".
+    deps.resolving = true;
+    auto cardObj = std::make_shared<CardObject>(*m_connection, sdbus::ObjectPath{cardPath}, 0U,
+                                                sdbus::ObjectPath{readerPath}, m_core, m_launcher, std::move(deps));
     {
         std::lock_guard lock(m_cardsMutex);
         m_pendingCards.insert_or_assign(cardPath, PendingCard{readerPath, readerName, {}, card.atrHex});
+        m_cards.insert_or_assign(cardPath, std::move(cardObj));
     }
+    log::infof("exported card {} (resolving)", cardPath);
     scheduleCardResolve(cardPath, readerPath, readerName);
 }
 
@@ -432,21 +423,19 @@ void AgentFrontend::withdrawObject(ObjectId id)
         return;
     }
     const std::string cardPath = agentObjectPath("card", id);
-    // A card may be in either lifecycle state: still PENDING its held-session
-    // resolution (not yet exported) or already EXPORTED in m_cards. Handle both
-    // under m_cardsMutex (mutually exclusive with the loop-thread
-    // applyCardResolution claim+create):
+    // An exported card may still be resolving (in m_pendingCards as well as
+    // m_cards) or resolved (in m_cards only). Handle both under m_cardsMutex
+    // (mutually exclusive with the loop-thread applyCardResolution claim):
     //   * Pending: erase from m_pendingCards so a resolve that lands later finds
-    //     nothing and is dropped (applyCardResolution's pending re-check), AND so
-    //     an in-flight applyCardResolution that is mid-construction drops the
-    //     just-built CardObject instead of publishing a gone card.
+    //     nothing and is dropped (applyCardResolution's pending check).
     //   * Exported: move the co-owning share out, erase the map entry, then drop
-    //     the share OUTSIDE the lock. ~CardObject runs unregisterAdaptor (bus
-    //     lock), which we keep off the m_cardsMutex critical section. Dropping the
-    //     share here frees the object ONLY if no other owner exists: a concurrent
-    //     loop-thread applyCardTypeUpdate that copied the share (see there) keeps
-    //     it alive until its update completes and then runs ~CardObject itself, so
-    //     this monitor-thread erase never pulls the object out from under it.
+    //     the share OUTSIDE the lock. ~CardObject emits InterfacesRemoved and runs
+    //     unregisterAdaptor (bus lock), which we keep off the m_cardsMutex
+    //     critical section. Dropping the share here frees the object ONLY if no
+    //     other owner exists: a concurrent loop-thread applyCardTypeUpdate or
+    //     applyCardResolution that copied the share keeps it alive until its
+    //     update completes and then runs ~CardObject itself, so this
+    //     monitor-thread erase never pulls the object out from under it.
     std::shared_ptr<CardObject> dyingCard;
     bool wasCard = false;
     {

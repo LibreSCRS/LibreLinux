@@ -239,6 +239,26 @@ and its secure PIN/CAN entry prompter, plus a client PKCS#11 module.
 
 ### Changed
 
+- **A card is on the bus as soon as it is present.** The agent exports its
+  `Card1` object the moment the card is inserted, with the new property
+  `Resolution = "resolving"`, while it is still finding out which plugin
+  serves the card: `Capabilities` is 0 and `PreReadAuthMethod` and `CardType`
+  are `""`, meaning nothing yet. When that ends, one `PropertiesChanged`
+  carries the card's `Capabilities`, `PreReadAuthMethod`, `CardType` (when
+  known) and `Resolution = "resolved"`. Until then every `Card1` and
+  `Credentials1` method is refused at entry with
+  `Error.UnsupportedOnThisCard` and the message "the card is still being
+  resolved". A client must follow `PropertiesChanged` or `Resolution` instead
+  of judging the card from its `InterfacesAdded` snapshot. A card removed
+  while it resolves leaves the bus at once. Earlier releases exported a card
+  only once it was resolved.
+  - A client from an earlier release shows such a card as unknown for as
+    long as it resolves, up to a few seconds.
+  - A PKCS#11 module from an earlier release takes the refused read as a
+    card without certificates and keeps that until a reader or card changes.
+    This release's module does not read a card that is still being resolved:
+    its slot shows no key, and the next slot query asks again.
+
 - **A certificate whose key on the card does not match it is no longer
   offered for signing.** The agent still lists it, with `pairing`
   `keyMismatch` as the reason, and the PKCS#11 module shows it without a

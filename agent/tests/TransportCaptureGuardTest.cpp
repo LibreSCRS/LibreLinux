@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// Guard: the per-reader deferred-publish worker closure must marshal back through a
+// Guard: the per-reader card-resolution worker closure must marshal back through a
 // post sink the transport HANDS OUT (loopPostSink), value-captured by the closure,
 // NOT through a concrete transport-owned poster member dereferenced off the loop
 // thread. Reads the shipped source so the invariant survives refactors — the worker

@@ -13,8 +13,8 @@ CallerAuthorizerProductionGateTest 2
 CallerAuthorizerTest 6
 CallerIdentityTest 2
 Card1MethodsXmlCodegenTest 1
-CardObjectOperationsTest 35
-CardOperationsIntegrationTest 18
+CardObjectOperationsTest 36
+CardOperationsIntegrationTest 22
 CertResultWireSignatureTest 2
 Certificates1XmlCodegenTest 1
 Config1PropertyKeyMirrorTest 2
@@ -23,7 +23,7 @@ ConfigPathsTest 8
 CredentialsDbusTest 26
 CscaImportDbusTest 28
 DBusAgentClientContractTest 28
-DBusAgentClientTest 54
+DBusAgentClientTest 56
 DBusServiceTest 24
 EnvPrompterServiceTest 15
 GrantGateTest 3

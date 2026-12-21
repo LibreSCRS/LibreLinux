@@ -54,6 +54,11 @@ constexpr const char* kInvalidRequestErrName = LibreLinux::AgentWire::kErrInvali
 constexpr const char* kInternalErrName = "org.librescrs.Agent.Error.Internal";
 constexpr const char* kBadParamErrName = "org.librescrs.Agent.Error.UnsupportedSignatureParameter";
 constexpr const char* kInputTooLargeErrName = "org.librescrs.Agent.Error.InputTooLarge";
+
+// Card1.Resolution vocabulary, and what every gate says while a card resolves.
+constexpr const char* kResolving = "resolving";
+constexpr const char* kResolved = "resolved";
+constexpr const char* kStillResolving = "the card is still being resolved";
 // RateLimited / NotAuthorized are part of the shared credential contract, so
 // they are sourced directly from common/AgentErrorNames.h at each call site
 // (no hand-spelled local copy to drift from the producer/consumer spelling).
@@ -311,8 +316,8 @@ CardObject::CardObject(sdbus::IConnection& connection, sdbus::ObjectPath path, s
                        sdbus::ObjectPath reader, AgentCore& core, Operations::OperationLauncher& launcher,
                        CardOperationDeps deps)
     : AdaptorInterfaces(connection, path), m_connection(connection), m_capabilities(capabilities),
-      m_reader(std::move(reader)), m_core(core), m_launcher(launcher), m_deps(std::move(deps)),
-      m_selfPath(std::move(path)), m_cardType(m_deps.cardType)
+      m_resolving(deps.resolving), m_reader(std::move(reader)), m_core(core), m_launcher(launcher),
+      m_deps(std::move(deps)), m_selfPath(std::move(path)), m_cardType(m_deps.cardType)
 {
     registerAdaptor();
     // Announce over the ObjectManager so a client tracking the live tree resolves
@@ -379,8 +384,12 @@ sdbus::ObjectPath CardObject::Reader()
 
 std::string CardObject::PreReadAuthMethod()
 {
-    // Empty (e.g. a test that never set it) reads as the no-unlock default,
-    // matching the documented Card1.PreReadAuthMethod vocabulary.
+    // While the card resolves the value is not known, and the wire says so
+    // with "". Once it is resolved, empty (e.g. a test that never set it)
+    // reads as the no-unlock default, matching the documented vocabulary.
+    if (m_resolving) {
+        return m_deps.preReadAuth;
+    }
     return m_deps.preReadAuth.empty() ? std::string{"None"} : m_deps.preReadAuth;
 }
 
@@ -394,6 +403,34 @@ std::string CardObject::Atr()
 {
     // Immutable after construction (known before this object exists); no lock.
     return m_deps.atrHex;
+}
+
+std::string CardObject::Resolution()
+{
+    return m_resolving ? kResolving : kResolved;
+}
+
+void CardObject::applyResolution(std::uint32_t capabilities, std::string preReadAuth, const std::string& cardType)
+{
+    if (!m_resolving) {
+        return;
+    }
+    std::vector<sdbus::PropertyName> changed{sdbus::PropertyName{"Capabilities"},
+                                             sdbus::PropertyName{"PreReadAuthMethod"}};
+    m_capabilities = capabilities;
+    m_deps.preReadAuth = std::move(preReadAuth);
+    if (!cardType.empty()) {
+        const std::lock_guard guard(m_cardTypeMutex);
+        if (m_cardType != cardType) {
+            m_cardType = cardType;
+            changed.emplace_back("CardType");
+        }
+    }
+    m_resolving = false;
+    changed.emplace_back("Resolution");
+    // Outside m_cardTypeMutex: the emit takes the sd-bus connection lock.
+    getObject().emitPropertiesChangedSignal(sdbus::InterfaceName{org::librescrs::Agent::Card1_adaptor::INTERFACE_NAME},
+                                            changed);
 }
 
 void CardObject::updateCardType(const std::string& cardType)
@@ -425,6 +462,11 @@ bool CardObject::hasPkiCapability() const noexcept
 bool CardObject::hasPinManagementCapability() const noexcept
 {
     return (m_capabilities & kPinManagementCapBit) != 0u;
+}
+
+std::string CardObject::refusal(const char* withoutCapability) const
+{
+    return m_resolving ? kStillResolving : withoutCapability;
 }
 
 void CardObject::rateLimitCredentialMutation(const std::string& sender) const
@@ -477,7 +519,8 @@ std::string CardObject::callerRequesterLabel() const noexcept
 sdbus::ObjectPath CardObject::ReadIdentity()
 {
     if (!hasIdentityCapability()) {
-        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise IdentityData capability"};
+        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName},
+                           refusal("Card does not advertise IdentityData capability")};
     }
     // Resolve the caller's identity + capture the sender WHILE the in-flight
     // message is still current (both read the per-call message credentials).
@@ -494,7 +537,8 @@ sdbus::ObjectPath CardObject::GetPhoto()
         // Photo metadata lives in IdentityData; a card without the bit can
         // never carry a photo, so the gate fires here rather than deferring
         // a guaranteed-empty cache lookup into the Operation.
-        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise IdentityData capability"};
+        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName},
+                           refusal("Card does not advertise IdentityData capability")};
     }
     const std::string requester = callerRequesterLabel();
     const std::string sender = callerSender();
@@ -505,7 +549,7 @@ sdbus::ObjectPath CardObject::GetPhoto()
 sdbus::ObjectPath CardObject::ReadCertificates()
 {
     if (!hasPkiCapability()) {
-        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PKI capability"};
+        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, refusal("Card does not advertise PKI capability")};
     }
     const std::string requester = callerRequesterLabel();
     const std::string sender = callerSender();
@@ -515,7 +559,7 @@ sdbus::ObjectPath CardObject::ReadCertificates()
 sdbus::ObjectPath CardObject::ReadTokenInfo()
 {
     if (!hasPkiCapability()) {
-        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PKI capability"};
+        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, refusal("Card does not advertise PKI capability")};
     }
     const std::string requester = callerRequesterLabel();
     const std::string sender = callerSender();
@@ -529,7 +573,7 @@ void CardObject::Sign(sdbus::Result<sdbus::ObjectPath>&& result, std::string cer
 {
     if (!hasPkiCapability()) {
         result.returnError(
-            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PKI capability"});
+            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, refusal("Card does not advertise PKI capability")});
         return;
     }
     if (certId.empty()) {
@@ -623,7 +667,7 @@ void CardObject::SignBatch(sdbus::Result<sdbus::ObjectPath>&& result,
 {
     if (!hasPkiCapability()) {
         result.returnError(
-            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PKI capability"});
+            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, refusal("Card does not advertise PKI capability")});
         return;
     }
     if (certId.empty()) {
@@ -761,8 +805,8 @@ void CardObject::ManagePin(sdbus::Result<sdbus::ObjectPath>&& result, std::strin
     // PinManagement (bit 3) is refused at entry with no Operation minted, mirroring
     // the Identity/PKI gates.
     if (!hasPinManagementCapability()) {
-        result.returnError(
-            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PinManagement capability"});
+        result.returnError(sdbus::Error{sdbus::Error::Name{kUnsupportedErrName},
+                                        refusal("Card does not advertise PinManagement capability")});
         return;
     }
 
@@ -832,8 +876,8 @@ sdbus::ObjectPath CardObject::managePinGranted(const std::string& pinId, const s
 void CardObject::ActivateSigningKey(sdbus::Result<sdbus::ObjectPath>&& result, std::vector<std::uint8_t> keyIdentity)
 {
     if (!hasPinManagementCapability()) {
-        result.returnError(
-            sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PinManagement capability"});
+        result.returnError(sdbus::Error{sdbus::Error::Name{kUnsupportedErrName},
+                                        refusal("Card does not advertise PinManagement capability")});
         return;
     }
     // Authorize + rate-limit (BEFORE any prompt). The key is resolved inside the
@@ -869,7 +913,8 @@ sdbus::ObjectPath CardObject::ListCredentials()
     // A read of the card's PIN credentials. Gates on PinManagement (no listing is
     // meaningful without it) but is NOT rate-limited — no card-state mutation.
     if (!hasPinManagementCapability()) {
-        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName}, "Card does not advertise PinManagement capability"};
+        throw sdbus::Error{sdbus::Error::Name{kUnsupportedErrName},
+                           refusal("Card does not advertise PinManagement capability")};
     }
     const std::string requester = callerRequesterLabel();
     const std::string sender = callerSender();

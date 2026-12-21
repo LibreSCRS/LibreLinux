@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
 // Compile-only contract test: the Card1 adaptor must declare the documented
-// properties (Capabilities, Reader, PreReadAuthMethod, CardType, Atr) and
-// methods (ReadIdentity, GetPhoto, ReadCertificates, Sign) with the documented
-// signatures. The generated members are private-virtual per sdbus-c++
+// properties (Capabilities, Reader, PreReadAuthMethod, CardType, Atr,
+// Resolution) and methods (ReadIdentity, GetPhoto, ReadCertificates, Sign) with
+// the documented signatures. The generated members are private-virtual per sdbus-c++
 // convention, so we verify their existence by overriding them in a derived
 // class (private-virtual is callable via the vtable, just not nameable outside
 // the class).
@@ -40,6 +40,10 @@ private:
     {
         return "";
     }
+    std::string Resolution() override
+    {
+        return "resolved";
+    }
     sdbus::ObjectPath ReadIdentity() override
     {
         return sdbus::ObjectPath{"/"};
@@ -67,7 +71,7 @@ private:
     {}
 };
 static_assert(!std::is_abstract_v<Card1Probe>,
-              "Card1 adaptor must expose PreReadAuthMethod + CardType + Atr + ReadIdentity + GetPhoto + "
+              "Card1 adaptor must expose PreReadAuthMethod + CardType + Atr + Resolution + ReadIdentity + GetPhoto + "
               "ReadCertificates + ReadTokenInfo + Sign + SignBatch pure-virtuals");
 } // namespace
 

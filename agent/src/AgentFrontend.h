@@ -26,17 +26,18 @@ struct CardOperationDeps;
 // The inbound frontend. OWNS the exported Reader1/Card1 object lifetimes, the
 // root ManagerObject (Manager1 + Config1 + Pkcs11_1 + ObjectManager), and the
 // PKCS#11 broker. It registers a materialization callback on the transport; each
-// typed presence delta creates/destroys the matching sdbus object. Card creation
-// is DEFERRED: the authoritative capabilities + pre-read auth are resolved on the
-// per-reader worker-HELD session (the sole CardSession opener) and marshaled back
-// onto the loop thread before the Card1 object is created.
+// typed presence delta creates/destroys the matching sdbus object. A card is
+// exported the moment it is present, as resolving: the authoritative
+// capabilities + pre-read auth are resolved on the per-reader worker-HELD session
+// (the sole CardSession opener) and marshaled back onto the loop thread, where
+// one PropertiesChanged on the existing Card1 object ends the resolution.
 //
 // Borrows the transport, the connection and the AgentCore (whose operation
 // scheduler, caches, authorizer, rate limiter, configuration and PKCS#11 broker it
 // serves), and owns the OperationLauncher every card object launches through. All
 // borrowed objects MUST outlive this frontend (AgentService enforces this via
 // member declaration order: the core -- including the OperationManager whose
-// workers the deferred-publish hop enqueues and the broker -- is torn down AFTER
+// workers the card-resolution hop enqueues and the broker -- is torn down AFTER
 // this frontend, and the transport AFTER the core).
 class AgentFrontend
 {
@@ -87,10 +88,10 @@ private:
 
     // Probe @p cardPath's card on its reader's worker (the held session, the sole
     // opener) through the agent library's resolution policy and marshal the
-    // probe onto the loop thread (applyCardResolution), which then CREATES +
-    // exports the Card1 object. On worker-queue backpressure it reschedules
+    // probe onto the loop thread (applyCardResolution), which then ends the
+    // exported card's resolution. On worker-queue backpressure it reschedules
     // itself on the loop after the policy's first retry delay, so the card is
-    // eventually published and never silently dropped. Safe to call from the
+    // eventually resolved and never left resolving. Safe to call from the
     // monitor thread (materializeCard) or the loop thread (a retry). No-op when
     // no loop poster is wired (bus-less test).
     void scheduleCardResolve(const std::string& cardPath, const std::string& readerPath, const std::string& readerName);
@@ -99,10 +100,10 @@ private:
     void rescheduleCardResolve(const std::string& cardPath, const std::string& readerPath,
                                const std::string& readerName, std::chrono::milliseconds delay);
     // Loop-thread sink: what the policy makes of @p probe -- probe again after
-    // a wait, or CREATE + export the Card1 object now with what the probe
-    // learned (deferred publish), taking the reader's power hold and parking a
-    // background identity read when the policy says so. A no-op if the card
-    // was removed meanwhile. Guarded by m_cardsMutex.
+    // a wait (the card stays resolving), or end the exported card's resolution
+    // now with what the probe learned, taking the reader's power hold and
+    // parking a background identity read when the policy says so. A no-op if
+    // the card was removed meanwhile. Guarded by m_cardsMutex.
     void applyCardResolution(const std::string& cardPath, const std::string& readerPath, const std::string& readerName,
                              const CardProbe& probe);
     // Build the onCardTypeResolved callback CardOperationDeps carries into every
@@ -145,8 +146,8 @@ private:
     // always done OUTSIDE m_readersMutex to preserve the bus/agent lock order.
     mutable std::mutex m_readersMutex;
     std::map<std::string, std::unique_ptr<ReaderObject>> m_readers;
-    // Cards awaiting their held-session capability + pre-read-auth resolution
-    // before they are CREATED + exported (deferred publish). Keyed by the card
+    // Exported cards whose held-session capability + pre-read-auth resolution
+    // has not ended (they are in m_cards too, resolving). Keyed by the card
     // object path; carries the reader path/name the worker hop needs and how much
     // of the policy's retry budget the card has used. Guarded by m_cardsMutex.
     struct PendingCard
@@ -156,8 +157,7 @@ private:
         ResolveAttempts attempts;
         // atrHex is known synchronously at insertion (PresenceModel), well
         // before the held-session resolve this struct waits on; carried here
-        // so applyCardResolution can seed it once the CardObject is finally
-        // constructed.
+        // for the power-hold decision applyCardResolution makes.
         std::string atrHex;
     };
     std::map<std::string, PendingCard> m_pendingCards;
@@ -171,7 +171,7 @@ private:
     // ~CardObject (bus unexport), always OUTSIDE m_cardsMutex.
     std::map<std::string, std::shared_ptr<CardObject>> m_cards;
     // Guards m_cards + m_pendingCards: materialize/withdraw mutate them on the
-    // MONITOR thread while applyCardResolution creates/claims on the EVENT-LOOP
+    // MONITOR thread while applyCardResolution claims on the EVENT-LOOP
     // thread. Bus (un)registration is always done OUTSIDE this lock; the shared
     // ownership above lets the loop thread keep a CardObject alive past a
     // concurrent withdraw's map erase.

@@ -193,6 +193,7 @@ public:
                 ->addVTable(sdbus::registerProperty("Capabilities").withGetter([] { return std::uint32_t{0x3}; }),
                             sdbus::registerProperty("Reader").withGetter([] { return sdbus::ObjectPath{kReader0}; }),
                             sdbus::registerProperty("PreReadAuthMethod").withGetter([this] { return m_preRead; }),
+                            sdbus::registerProperty("Resolution").withGetter([] { return std::string{"resolved"}; }),
                             sdbus::registerMethod("ReadCertificates")
                                 .implementedAs([this] { return readCertificates(); })
                                 .withOutputParamNames("operation"))
@@ -237,6 +238,7 @@ public:
             ->addVTable(sdbus::registerProperty("Capabilities").withGetter([] { return std::uint32_t{0x3}; }),
                         sdbus::registerProperty("Reader").withGetter([] { return sdbus::ObjectPath{kReader0}; }),
                         sdbus::registerProperty("PreReadAuthMethod").withGetter([this] { return m_preRead; }),
+                        sdbus::registerProperty("Resolution").withGetter([] { return std::string{"resolved"}; }),
                         sdbus::registerMethod("ReadCertificates")
                             .implementedAs([this] { return readCertificates(); })
                             .withOutputParamNames("operation"))

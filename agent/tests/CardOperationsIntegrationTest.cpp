@@ -71,9 +71,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -1372,12 +1374,12 @@ TEST(CardOperationsIntegration, PreReadAuthResolvedOnWorkerAndPublishedOnLoop)
 
         BusExporter exporter(*serverConn, registry);
         exporter.attachLoopPoster(poster);
-        // The frontend records the pending card + enqueues the worker resolve, then
-        // creates the Card1 on the loop thread when the resolve lands.
+        // The frontend exports the card resolving + enqueues the worker resolve,
+        // then ends the resolution on the loop thread when the resolve lands.
         AgentFrontend frontend(exporter, serverConn, core, "test");
 
-        // onCardInserted fires materialization synchronously: it records the card
-        // pending AND enqueues the worker pre-read-auth resolve.
+        // onCardInserted fires materialization synchronously: it exports the card
+        // resolving AND enqueues the worker pre-read-auth resolve.
         model.onReaderAdded("R0");
         model.onCardInserted("R0", {0x3B, 0x01});
 
@@ -1403,10 +1405,9 @@ TEST(CardOperationsIntegration, PreReadAuthResolvedOnWorkerAndPublishedOnLoop)
         std::string method = "<unset>";
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         while (std::chrono::steady_clock::now() < deadline) {
-            // The card is published via the deferred resolve (created on the loop
-            // thread only AFTER the worker resolves caps + pre-read auth on the held
-            // session), so Properties.Get throws UnknownObject until it exists —
-            // tolerate that window and retry.
+            // The card is published at presence with PreReadAuthMethod "" and gets
+            // "Can" once the worker resolves it on the held session; retry until
+            // then (and tolerate a Get that lands before the export).
             try {
                 sdbus::Variant v;
                 cardProxy->callMethod("Get")
@@ -1442,15 +1443,14 @@ TEST(CardOperationsIntegration, PreReadAuthResolvedOnWorkerAndPublishedOnLoop)
 // publishes Capabilities=0 and the fail-closed CardObject gate then refuses
 // EVERY operation (ReadIdentity / GetPhoto / ReadCertificates / Sign). The agent
 // must instead resolve capabilities from the per-reader worker-HELD session
-// (CapabilityResolver::resolveCandidates, via CardSessionHolder::fullResolution)
-// and create the Card1 object only AFTER that resolution completes, so the FIRST
-// published snapshot carries the correct, NON-ZERO Capabilities AND the correct
-// PreReadAuthMethod together (deferred publish).
+// (CapabilityResolver::resolveCandidates, via CardSessionHolder::fullResolution),
+// so the snapshot that says the card is resolved carries the correct, NON-ZERO
+// Capabilities AND the correct PreReadAuthMethod together.
 //
 // Asserts on the GetManagedObjects snapshot (exactly what the first-party PKCS#11
-// client reads): the very first time card/0 appears it already carries caps != 0
-// AND PreReadAuthMethod == "Can" in the SAME snapshot. On the pre-deferred
-// code the card is exported synchronously with the ATR-only caps=0, so this fails.
+// client reads): the first snapshot in which the card is resolved already
+// carries caps != 0 AND PreReadAuthMethod == "Can". An ATR-only resolution
+// would end it with caps=0, so this fails.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -1540,9 +1540,9 @@ TEST(CardOperationsIntegration, CapabilitiesResolvedFromHeldSessionForAidProbeOn
         // snapshot the first-party PKCS#11 client reads).
         AgentFrontend frontend(exporter, serverConn, core, "test");
 
-        // onCardInserted fires materialization synchronously: the card is recorded PENDING and
-        // a worker hop resolves caps + pre-read auth on the held session — the Card1
-        // is NOT exported here.
+        // onCardInserted fires materialization synchronously: the card is exported
+        // resolving and a worker hop resolves caps + pre-read auth on the held
+        // session.
         model.onReaderAdded("R0");
         model.onCardInserted("R0", {0x3B, 0x77}); // non-empty ATR, still no ATR-table match
 
@@ -1559,9 +1559,10 @@ TEST(CardOperationsIntegration, CapabilitiesResolvedFromHeldSessionForAidProbeOn
         auto rootProxy =
             sdbus::createProxy(*client, sdbus::ServiceName{kAgentServiceAidProbe}, sdbus::ObjectPath{kRootPath});
 
-        // Poll GetManagedObjects until card/0 appears. With the deferred publish the
-        // card is NEVER exported with the ATR-only caps=0: the first snapshot that
-        // contains it already carries the held-session-resolved values, co-published.
+        // Poll GetManagedObjects until the card is resolved. The card is published
+        // while it resolves (Capabilities 0, meaning nothing yet); the snapshot
+        // that says it is resolved carries the held-session-resolved values,
+        // co-published.
         std::uint32_t caps = 0;
         std::string preRead = "<unset>";
         bool sawCard = false;
@@ -1572,7 +1573,8 @@ TEST(CardOperationsIntegration, CapabilitiesResolvedFromHeldSessionForAidProbeOn
                 .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
                 .storeResultsTo(managed);
             auto it = managed.find(sdbus::ObjectPath{kCardPath});
-            if (it != managed.end() && it->second.contains(kCard1Iface)) {
+            if (it != managed.end() && it->second.contains(kCard1Iface) &&
+                it->second.at(kCard1Iface).at("Resolution").get<std::string>() == "resolved") {
                 const auto& props = it->second.at(kCard1Iface);
                 caps = props.at("Capabilities").get<std::uint32_t>();
                 preRead = props.at("PreReadAuthMethod").get<std::string>();
@@ -1582,7 +1584,7 @@ TEST(CardOperationsIntegration, CapabilitiesResolvedFromHeldSessionForAidProbeOn
             std::this_thread::sleep_for(20ms);
         }
 
-        EXPECT_TRUE(sawCard) << "card/0 must eventually be published";
+        EXPECT_TRUE(sawCard) << "the card must eventually be resolved";
         constexpr std::uint32_t kExpectedCaps =
             static_cast<std::uint32_t>(LibreSCRS::Plugin::CardCapabilities::IdentityData) |
             static_cast<std::uint32_t>(LibreSCRS::Plugin::CardCapabilities::PKI);
@@ -1603,14 +1605,15 @@ TEST(CardOperationsIntegration, CapabilitiesResolvedFromHeldSessionForAidProbeOn
 
 // ---------------------------------------------------------------------------
 // Card1.CardType + Card1.Atr. Mirrors PreReadAuthResolvedOnWorkerAndPublishedOnLoop's
-// harness exactly (same deferred-publish machinery resolves cardType alongside
+// harness exactly (the same card-resolution hop resolves cardType alongside
 // caps/preReadAuth), then drives a REAL ReadIdentity through the SAME held
 // session's ARBITRATED candidate to prove the post-read authoritative update
 // reaches an already-published CardObject via PropertiesChanged (not just at
 // construction time). Asserts:
 //   * Atr is the uppercase-hex ATR, published from the FIRST snapshot;
-//   * CardType is the arbitrated candidate's pluginId, ALSO from the FIRST
-//     snapshot (the deferred-resolve point, not a later push);
+//   * CardType is the arbitrated candidate's pluginId, carried by the
+//     PropertiesChanged that says the card is resolved (the first snapshot
+//     still says resolving, with an empty CardType);
 //   * a completed ReadIdentity flips CardType to the read's authoritative
 //     CardData::cardType (deliberately a DIFFERENT string than the pluginId
 //     here, so the flip is unambiguous — not a coincidental re-read of the
@@ -1740,8 +1743,8 @@ TEST(CardOperationsIntegration, CardTypeAndAtrResolvedAtInsertionThenAuthoritati
             return v.get<std::string>();
         };
 
-        // Step 1: the deferred-resolve snapshot (arbitrated cardType +
-        // atrHex), before any read.
+        // Step 1: the snapshot that says the card is resolved (arbitrated
+        // cardType + atrHex), before any read.
         std::string cardType = "<unset>";
         std::string atrProp = "<unset>";
         {
@@ -1942,6 +1945,15 @@ TEST(CardOperationsIntegration, CardTypeUpdateForWithdrawnCardIsDroppedWithoutCr
             auto it = managed.find(sdbus::ObjectPath{kCardPath});
             return it != managed.end() && it->second.contains(kCard1Iface);
         };
+        auto cardResolved = [&]() -> bool {
+            ManagedObjects managed;
+            rootProxy->callMethod("GetManagedObjects")
+                .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
+                .storeResultsTo(managed);
+            auto it = managed.find(sdbus::ObjectPath{kCardPath});
+            return it != managed.end() && it->second.contains(kCard1Iface) &&
+                   it->second.at(kCard1Iface).at("Resolution").get<std::string>() == "resolved";
+        };
 
         // Watch for a CardType PropertiesChanged carrying the post-read value: the
         // withdrawn card must NEVER emit one (the update is dropped, not applied).
@@ -1951,15 +1963,14 @@ TEST(CardOperationsIntegration, CardTypeUpdateForWithdrawnCardIsDroppedWithoutCr
         auto cardProxy =
             sdbus::createProxy(*client, sdbus::ServiceName{kAgentServiceWithdrawRace}, sdbus::ObjectPath{kCardPath});
 
-        // Step 1: wait for the deferred publish (card exported with the
-        // single-candidate insertion cardType).
+        // Step 1: wait for the card to be resolved (it serves no read before).
         {
             const auto deadline = std::chrono::steady_clock::now() + 3s;
-            while (std::chrono::steady_clock::now() < deadline && !cardPresent()) {
+            while (std::chrono::steady_clock::now() < deadline && !cardResolved()) {
                 std::this_thread::sleep_for(20ms);
             }
         }
-        ASSERT_TRUE(cardPresent()) << "card/2 must be published before the race";
+        ASSERT_TRUE(cardResolved()) << "card/2 must be resolved before the race";
 
         cardProxy->uponSignal(sdbus::SignalName{"PropertiesChanged"})
             .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.Properties"})
@@ -2101,7 +2112,7 @@ private:
 
 struct InsertionOutcome
 {
-    bool exported{false};
+    bool exported{false}; // published AND resolved
     std::uint32_t caps{0};
     int opens{0};
     bool held{false};
@@ -2109,7 +2120,7 @@ struct InsertionOutcome
 };
 
 // Insert one card into the OMNIKEY's contact slot (its CL twin present, empty)
-// and wait for the card to be exported. @p failFirst opens are refused, the
+// and wait for the card to be resolved. @p failFirst opens are refused, the
 // way a card another process holds exclusively refuses them.
 InsertionOutcome
 insertIntoContactSlot(int failFirst,
@@ -2184,7 +2195,8 @@ insertIntoContactSlot(int failFirst,
                 .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
                 .storeResultsTo(managed);
             for (const auto& [path, ifaces] : managed) {
-                if (const auto card = ifaces.find(kCard1Iface); card != ifaces.end()) {
+                if (const auto card = ifaces.find(kCard1Iface);
+                    card != ifaces.end() && card->second.at("Resolution").get<std::string>() == "resolved") {
                     out.caps = card->second.at("Capabilities").get<std::uint32_t>();
                     out.exported = true;
                 }
@@ -2193,8 +2205,8 @@ insertIntoContactSlot(int failFirst,
                 std::this_thread::sleep_for(20ms);
             }
         }
-        // The card is exported last: every probe and retry has run by now, and
-        // the hold, if any, was set in the same loop step as the export.
+        // The card is resolved last: every probe and retry has run by now, and
+        // the hold, if any, was set in the same loop step as the resolution.
         out.opens = opens->load();
         out.held = core.operationManager().isReaderHeldForTest(contactReader);
         out.backgroundRequests = core.operationManager().backgroundRequestsForTest(contactReader);
@@ -2216,7 +2228,7 @@ insertIntoContactSlot(int failFirst,
 TEST(CardOperationsIntegration, AProbeThatCouldNotOpenTheCardIsRetriedThenHeld)
 {
     const auto out = insertIntoContactSlot(/*failFirst=*/2);
-    ASSERT_TRUE(out.exported) << "the card must be exported within 5 s";
+    ASSERT_TRUE(out.exported) << "the card must be resolved within 5 s";
     EXPECT_EQ(out.caps, static_cast<std::uint32_t>(LibreSCRS::Plugin::CardCapabilities::PKI));
     EXPECT_EQ(out.opens, 3) << "two refused opens, then the one that served";
     EXPECT_TRUE(out.held) << "a served card on the OMNIKEY contact slot is held";
@@ -2227,14 +2239,14 @@ TEST(CardOperationsIntegration, AProbeThatCouldNotOpenTheCardIsRetriedThenHeld)
 TEST(CardOperationsIntegration, AnIdentityCardAsksForTheBackgroundIdentityRead)
 {
     const auto out = insertIntoContactSlot(/*failFirst=*/0, LibreSCRS::Plugin::CardCapabilities::IdentityData);
-    ASSERT_TRUE(out.exported) << "the card must be exported within 5 s";
+    ASSERT_TRUE(out.exported) << "the card must be resolved within 5 s";
     EXPECT_EQ(out.backgroundRequests, 1U);
 }
 
 TEST(CardOperationsIntegration, APkiOnlyCardAsksForNoBackgroundRead)
 {
     const auto out = insertIntoContactSlot(/*failFirst=*/0);
-    ASSERT_TRUE(out.exported) << "the card must be exported within 5 s";
+    ASSERT_TRUE(out.exported) << "the card must be resolved within 5 s";
     EXPECT_EQ(out.backgroundRequests, 0U);
 }
 
@@ -2477,4 +2489,416 @@ TEST(CardOperationsIntegration, RawSignWithManageDeniedOffersNoPreparation)
               std::vector<LibreSCRS::PrompterWire::NoticeKind>{LibreSCRS::PrompterWire::NoticeKind::PinNeedsChange});
     EXPECT_EQ(prompter->secretDialogs(), 0);
     EXPECT_EQ(plugin->mutations(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// A card is published the moment it is present, while the agent is still
+// recognising it, and its values arrive in one PropertiesChanged when that
+// ends. Same production presence path as above; the insertion probe can be
+// held inside the resolver so the test sees the card while it resolves.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kAgentServiceResolving = "org.librescrs.Agent.Test.E2E.Resolving";
+constexpr const char* kResolvingReader = "R0";
+constexpr const char* kResolvedCardType = "resolving-stub";
+constexpr std::uint32_t kResolvedCaps = static_cast<std::uint32_t>(LibreSCRS::Plugin::CardCapabilities::PKI);
+
+// Holds every insertion probe inside resolveCandidates until let go. Shared
+// so a worker still inside it when the test ends waits on live memory.
+class ProbeGate
+{
+public:
+    void enter()
+    {
+        std::unique_lock lock(m_mutex);
+        ++m_entered;
+        m_cv.notify_all();
+        m_cv.wait(lock, [this] { return m_open; });
+    }
+    [[nodiscard]] bool waitEntered(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this] { return m_entered > 0; });
+    }
+    void letGo()
+    {
+        {
+            const std::lock_guard lock(m_mutex);
+            m_open = true;
+        }
+        m_cv.notify_all();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    int m_entered{0};
+    bool m_open{false};
+};
+
+// PKI only (so no background identity read follows), Can before a read.
+class ResolvedPlugin final : public LibreSCRS::Plugin::CardPlugin
+{
+public:
+    ResolvedPlugin()
+    {
+        setIdentity(kResolvedCardType, 0);
+    }
+    LibreSCRS::Plugin::CardCapabilities capabilities() const override
+    {
+        return LibreSCRS::Plugin::CardCapabilities::PKI;
+    }
+    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
+    {
+        return {};
+    }
+    LibreSCRS::Auth::PreReadAuthMethod preReadAuth(LibreSCRS::SmartCard::CardSession& /*session*/) const override
+    {
+        return LibreSCRS::Auth::PreReadAuthMethod::Can;
+    }
+
+protected:
+    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession& /*session*/,
+                                             GroupCallback /*onGroup*/) const override
+    {
+        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
+    }
+};
+
+class GatedResolver final : public CapabilityResolver
+{
+public:
+    explicit GatedResolver(std::shared_ptr<ProbeGate> gate) : m_gate(std::move(gate)) {}
+    std::vector<std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>>
+    resolveCandidates(std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) override
+    {
+        m_gate->enter();
+        return {std::make_shared<ResolvedPlugin>()};
+    }
+
+private:
+    std::shared_ptr<ProbeGate> m_gate;
+};
+
+// What the client saw on the bus, in order.
+struct BusEvent
+{
+    enum class Kind { Added, Removed, Changed } kind;
+    std::string path;
+    std::map<std::string, sdbus::Variant> card1; // Card1 properties carried, if any
+};
+
+// The agent with one reader and its loop running, and a client that records
+// every ObjectManager and Card1 property signal from the moment it exists.
+// insert() puts a card in the reader.
+class ResolvingAgent
+{
+public:
+    explicit ResolvingAgent(LibreSCRS::Agent::Operations::SessionFactory sessions = fakeSessionFactory())
+        : m_gate(std::make_shared<ProbeGate>()), m_resolver(m_gate)
+    {
+        m_server = sdbus::createSessionBusConnection();
+        m_server->requestName(sdbus::ServiceName{kAgentServiceResolving});
+        if (sd_event_new(&m_ev) < 0) {
+            m_ev = nullptr;
+            return;
+        }
+        m_server->attachSdEventLoop(m_ev);
+        m_poster = std::make_shared<EventLoopPoster>(m_ev);
+        m_model = std::make_unique<PresenceModel>(m_registry, m_resolver);
+        const auto dir = Testing::testCoreDir(std::string{"resolving-"} +
+                                              ::testing::UnitTest::GetInstance()->current_test_info()->name());
+        m_core = std::make_unique<AgentCore>(m_resolver, m_authz, std::make_shared<NopPrompter>(), dir / "agent.conf",
+                                             dir / "cache", Testing::noReaderCard(), Testing::noCardKey());
+        m_core->operationManager().setSessionFactoryForTest(std::move(sessions));
+        m_exporter = std::make_unique<BusExporter>(*m_server, m_registry);
+        m_exporter->attachLoopPoster(m_poster);
+        m_frontend = std::make_unique<AgentFrontend>(*m_exporter, m_server, *m_core, "test");
+        m_model->onReaderAdded(kResolvingReader);
+        m_loop = std::jthread([ev = m_ev](const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+                sd_event_run(ev, 50'000); // 50 ms tick
+            }
+        });
+
+        m_client = sdbus::createSessionBusConnection();
+        const std::string sender = std::string{"type='signal',sender='"} + kAgentServiceResolving + "'";
+        m_watch = m_client->addMatch(
+            sender + ",interface='org.freedesktop.DBus.ObjectManager'",
+            [this](sdbus::Message msg) {
+                const std::string member = msg.getMemberName();
+                sdbus::ObjectPath path;
+                if (member == "InterfacesAdded") {
+                    std::map<std::string, std::map<std::string, sdbus::Variant>> ifaces;
+                    msg >> path >> ifaces;
+                    record(BusEvent{BusEvent::Kind::Added, path, ifaces[kCard1Iface]});
+                } else if (member == "InterfacesRemoved") {
+                    std::vector<std::string> ifaces;
+                    msg >> path >> ifaces;
+                    record(BusEvent{BusEvent::Kind::Removed, path, {}});
+                }
+            },
+            sdbus::return_slot);
+        m_propsWatch = m_client->addMatch(
+            sender + ",interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+            [this](sdbus::Message msg) {
+                std::string iface;
+                std::map<std::string, sdbus::Variant> changed;
+                std::vector<std::string> invalidated;
+                msg >> iface >> changed >> invalidated;
+                if (iface == kCard1Iface) {
+                    record(BusEvent{BusEvent::Kind::Changed, msg.getPath(), std::move(changed)});
+                }
+            },
+            sdbus::return_slot);
+        m_client->enterEventLoopAsync();
+        m_root =
+            sdbus::createProxy(*m_client, sdbus::ServiceName{kAgentServiceResolving}, sdbus::ObjectPath{kRootPath});
+    }
+    ~ResolvingAgent()
+    {
+        // A probe still held would keep a worker from ever joining.
+        m_gate->letGo();
+        if (m_client) {
+            m_client->leaveEventLoop();
+        }
+        if (m_loop.joinable()) {
+            m_loop.request_stop();
+            m_loop.join();
+        }
+        m_root.reset();
+        m_frontend.reset();
+        m_exporter.reset();
+        m_core.reset();
+        m_model.reset();
+        if (m_ev != nullptr) {
+            m_server->detachSdEventLoop();
+            m_poster.reset();
+            sd_event_unref(m_ev);
+        }
+    }
+    ResolvingAgent(const ResolvingAgent&) = delete;
+    ResolvingAgent& operator=(const ResolvingAgent&) = delete;
+
+    void insert()
+    {
+        m_model->onCardInserted(kResolvingReader, {0x3B, 0x55});
+    }
+    void remove()
+    {
+        m_model->onCardRemoved(kResolvingReader);
+    }
+    [[nodiscard]] ProbeGate& gate() noexcept
+    {
+        return *m_gate;
+    }
+
+    // The published card's path and Card1 properties, or nothing.
+    [[nodiscard]] std::optional<std::pair<std::string, std::map<std::string, sdbus::Variant>>> card()
+    {
+        ManagedObjects managed;
+        m_root->callMethod("GetManagedObjects")
+            .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
+            .storeResultsTo(managed);
+        for (const auto& [path, ifaces] : managed) {
+            if (const auto it = ifaces.find(kCard1Iface); it != ifaces.end()) {
+                return std::pair{std::string{path}, it->second};
+            }
+        }
+        return std::nullopt;
+    }
+    // Waits up to @p timeout for @p done to hold of the published card (or
+    // of its absence); whether it did.
+    [[nodiscard]] bool waitFor(
+        const std::function<bool(const std::optional<std::pair<std::string, std::map<std::string, sdbus::Variant>>>&)>&
+            done,
+        std::chrono::milliseconds timeout = 5s)
+    {
+        for (const auto deadline = std::chrono::steady_clock::now() + timeout;
+             std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+            if (done(card())) {
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] std::string readerPath()
+    {
+        ManagedObjects managed;
+        m_root->callMethod("GetManagedObjects")
+            .onInterface(sdbus::InterfaceName{"org.freedesktop.DBus.ObjectManager"})
+            .storeResultsTo(managed);
+        for (const auto& [path, ifaces] : managed) {
+            if (ifaces.contains("org.librescrs.Agent.Reader1")) {
+                return path;
+            }
+        }
+        return {};
+    }
+    [[nodiscard]] std::vector<BusEvent> events()
+    {
+        const std::lock_guard lock(m_eventsMutex);
+        return m_events;
+    }
+
+private:
+    void record(BusEvent event)
+    {
+        const std::lock_guard lock(m_eventsMutex);
+        m_events.push_back(std::move(event));
+    }
+
+    std::shared_ptr<ProbeGate> m_gate;
+    GatedResolver m_resolver;
+    ObjectRegistry m_registry;
+    AllowAllAuthorizer m_authz;
+    std::shared_ptr<sdbus::IConnection> m_server;
+    sd_event* m_ev = nullptr;
+    std::shared_ptr<EventLoopPoster> m_poster;
+    std::unique_ptr<PresenceModel> m_model;
+    std::unique_ptr<AgentCore> m_core;
+    std::unique_ptr<BusExporter> m_exporter;
+    std::unique_ptr<AgentFrontend> m_frontend;
+    std::jthread m_loop;
+    std::mutex m_eventsMutex;
+    std::vector<BusEvent> m_events;
+    std::unique_ptr<sdbus::IConnection> m_client;
+    sdbus::Slot m_watch;
+    sdbus::Slot m_propsWatch;
+    std::unique_ptr<sdbus::IProxy> m_root;
+};
+
+std::string stringProp(const std::map<std::string, sdbus::Variant>& props, const char* name)
+{
+    const auto it = props.find(name);
+    return it == props.end() ? std::string{"<absent>"} : it->second.get<std::string>();
+}
+
+bool isResolved(const std::optional<std::pair<std::string, std::map<std::string, sdbus::Variant>>>& card)
+{
+    return card && stringProp(card->second, "Resolution") == "resolved";
+}
+
+} // namespace
+
+// The card is on the bus while its probe is still running: resolving, with
+// nothing known yet, and the PreReadAuthMethod the wire carries is "".
+TEST(CardObject, PublishedAtPresenceAsResolving)
+{
+    ResolvingAgent agent;
+    agent.insert();
+    ASSERT_TRUE(agent.gate().waitEntered(3s)) << "the insertion probe must start";
+
+    const auto card = agent.card();
+    ASSERT_TRUE(card.has_value()) << "the card must be published while it is being resolved";
+    const auto& props = card->second;
+    EXPECT_EQ(stringProp(props, "Resolution"), "resolving");
+    EXPECT_EQ(props.at("Capabilities").get<std::uint32_t>(), 0U);
+    EXPECT_EQ(stringProp(props, "PreReadAuthMethod"), "") << "not known yet, and not passed off as None";
+    EXPECT_EQ(stringProp(props, "CardType"), "");
+    EXPECT_EQ(stringProp(props, "Atr"), "3B55");
+    EXPECT_EQ(std::string{props.at("Reader").get<sdbus::ObjectPath>()}, agent.readerPath());
+
+    const auto events = agent.events();
+    const auto added = std::ranges::find_if(
+        events, [&](const BusEvent& e) { return e.kind == BusEvent::Kind::Added && e.path == card->first; });
+    ASSERT_NE(added, events.end()) << "the card is announced when it is published";
+    EXPECT_EQ(stringProp(added->card1, "Resolution"), "resolving");
+}
+
+// The end of resolution is one PropertiesChanged that carries every value the
+// probe learned together with Resolution = resolved.
+TEST(CardObject, OnePropertiesChangedAtResolution)
+{
+    ResolvingAgent agent;
+    agent.insert();
+    ASSERT_TRUE(agent.gate().waitEntered(3s)) << "the insertion probe must start";
+    agent.gate().letGo();
+    ASSERT_TRUE(agent.waitFor(isResolved)) << "the card must be resolved within 5 s";
+    std::this_thread::sleep_for(300ms); // any later signal would have arrived by now
+
+    const auto card = agent.card();
+    ASSERT_TRUE(card.has_value());
+    std::vector<BusEvent> changes;
+    for (const auto& e : agent.events()) {
+        if (e.kind == BusEvent::Kind::Changed && e.path == card->first) {
+            changes.push_back(e);
+        }
+    }
+    ASSERT_EQ(changes.size(), 1U) << "the card's values arrive in exactly one PropertiesChanged";
+    const auto& changed = changes.front().card1;
+    EXPECT_EQ(stringProp(changed, "Resolution"), "resolved");
+    ASSERT_TRUE(changed.contains("Capabilities"));
+    EXPECT_EQ(changed.at("Capabilities").get<std::uint32_t>(), kResolvedCaps);
+    EXPECT_EQ(stringProp(changed, "PreReadAuthMethod"), "Can");
+    EXPECT_EQ(stringProp(changed, "CardType"), kResolvedCardType);
+}
+
+// A card pulled while it is being resolved leaves the bus at once, and the
+// probe that ends afterwards publishes nothing.
+TEST(AgentFrontend, WithdrawWhileResolvingRemovesTheExportedCard)
+{
+    ResolvingAgent agent;
+    agent.insert();
+    ASSERT_TRUE(agent.gate().waitEntered(3s)) << "the insertion probe must start";
+    const auto card = agent.card();
+    ASSERT_TRUE(card.has_value()) << "the card must be published while it is being resolved";
+
+    agent.remove();
+    EXPECT_TRUE(agent.waitFor([](const auto& c) { return !c.has_value(); }, 3s))
+        << "the card must leave the bus while its probe is still running";
+    agent.gate().letGo();
+    std::this_thread::sleep_for(300ms); // the probe ends and lands on the loop
+
+    EXPECT_FALSE(agent.card().has_value()) << "a probe that ends after the card is gone publishes nothing";
+    int removed = 0;
+    for (const auto& e : agent.events()) {
+        if (e.path != card->first) {
+            continue;
+        }
+        EXPECT_NE(e.kind, BusEvent::Kind::Changed) << "nothing is changed on a card that is gone";
+        removed += e.kind == BusEvent::Kind::Removed ? 1 : 0;
+    }
+    EXPECT_EQ(removed, 1);
+}
+
+// A card the probe cannot open is asked about again and stays resolving
+// through every wait; once the budget is spent it is resolved, unserved.
+TEST(AgentFrontend, RetryKeepsTheCardResolvingUntilTheBudgetEnds)
+{
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    ResolvingAgent agent(
+        [opens](const std::string&)
+            -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+            opens->fetch_add(1);
+            return std::unexpected{LibreSCRS::SmartCard::OpenError{
+                LibreSCRS::SmartCard::OpenError::Kind::SessionRefused, LibreSCRS::Auth::ErrorKeys::genericComm(),
+                std::string{"SCARD_E_SHARING_VIOLATION"}}};
+        });
+    agent.insert();
+    ASSERT_TRUE(agent.waitFor(isResolved)) << "the card must be resolved once the budget is spent";
+    std::this_thread::sleep_for(300ms);
+
+    EXPECT_EQ(opens->load(), 1 + CardResolutionPolicy{}.budget().maxRetries)
+        << "the first probe and every retry the budget allows, then no more";
+    const auto card = agent.card();
+    ASSERT_TRUE(card.has_value());
+    EXPECT_EQ(card->second.at("Capabilities").get<std::uint32_t>(), 0U);
+
+    std::vector<BusEvent> mine;
+    for (const auto& e : agent.events()) {
+        if (e.path == card->first) {
+            mine.push_back(e);
+        }
+    }
+    ASSERT_FALSE(mine.empty());
+    EXPECT_EQ(mine.front().kind, BusEvent::Kind::Added);
+    EXPECT_EQ(stringProp(mine.front().card1, "Resolution"), "resolving")
+        << "the card is published before its first probe and keeps resolving through the retries";
+    ASSERT_EQ(mine.size(), 2U) << "announced once, resolved once";
+    EXPECT_EQ(mine.back().kind, BusEvent::Kind::Changed);
+    EXPECT_EQ(stringProp(mine.back().card1, "Resolution"), "resolved");
+    ASSERT_TRUE(mine.back().card1.contains("Capabilities"));
+    EXPECT_EQ(mine.back().card1.at("Capabilities").get<std::uint32_t>(), 0U);
 }

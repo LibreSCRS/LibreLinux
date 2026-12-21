@@ -551,7 +551,10 @@ AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& comp
         if (reader.hasCard && haveCardPath) {
             // PreReadAuthMethod tells the two signing families apart; what the
             // module may do with each key is decided once, by certEntryFrom().
+            // Resolution says whether it means anything yet: absent (an agent
+            // that predates it) is resolved.
             std::string preRead = "None";
+            bool resolving = false;
             try {
                 auto cardIt = managed.find(cardPath);
                 if (cardIt != managed.end()) {
@@ -559,6 +562,8 @@ AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& comp
                     if (ci != cardIt->second.end()) {
                         if (auto p = ci->second.find("PreReadAuthMethod"); p != ci->second.end())
                             preRead = p->second.get<std::string>();
+                        if (auto r = ci->second.find("Resolution"); r != ci->second.end())
+                            resolving = r->second.get<std::string>() == "resolving";
                     }
                 }
             } catch (...) {
@@ -568,8 +573,14 @@ AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& comp
             std::vector<CertResultEntry> certs;
             std::vector<KeyRecordWire> keys;
             const std::string card{cardPath};
-            const auto outcome =
-                m_impl->isSettled(card) ? Impl::ReadOutcome::Settled : m_impl->readCerts(cardPath, certs, keys);
+            // A card the agent is still resolving is not read: the agent would
+            // refuse the read, and that refusal must not settle the card. It is
+            // asked about again on the next snapshot, which this one being
+            // incomplete makes happen even though no ObjectManager signal marks
+            // the end of a resolution.
+            const auto outcome = resolving                 ? Impl::ReadOutcome::AskAgain
+                                 : m_impl->isSettled(card) ? Impl::ReadOutcome::Settled
+                                                           : m_impl->readCerts(cardPath, certs, keys);
             if (outcome == Impl::ReadOutcome::AskAgain) {
                 complete = false;
             } else if (outcome == Impl::ReadOutcome::Settled) {

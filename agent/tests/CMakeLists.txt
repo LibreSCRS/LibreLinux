@@ -77,7 +77,7 @@ libreagent_gtest_discover_tests(BusExporterTest
     ENVIRONMENT "${LIBREAGENT_PRIVATE_BUS_ENV}"
     PROPERTIES TIMEOUT 120)
 
-# Static/source guard: the deferred-publish worker hop must marshal back through the
+# Static/source guard: the card-resolution worker hop must marshal back through the
 # transport-handed-out post sink, never a concrete transport poster member. Reads the
 # shipped source, so it needs no bus and no link against the agent core.
 add_executable(TransportCaptureGuardTest TransportCaptureGuardTest.cpp)

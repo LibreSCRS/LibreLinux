@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1489,4 +1490,62 @@ TEST(CardObjectOperations, SignBatchWithManageDeniedOffersNoPreparation)
               std::vector<LibreSCRS::PrompterWire::NoticeKind>{LibreSCRS::PrompterWire::NoticeKind::PinNeedsChange});
     EXPECT_EQ(host.prompter->secretDialogs(), 0);
     EXPECT_EQ(host.plugin->mutations(), 0);
+}
+
+// While the card is being resolved every Card1 and Credentials1 method is
+// refused at entry, before any Operation exists, with the error a card without
+// the capability gets and a message that says why.
+TEST(CardObject, MethodsRefuseWhileResolving)
+{
+    auto serverConn = sdbus::createSessionBusConnection();
+    ASSERT_NE(serverConn, nullptr) << "run under dbus-run-session";
+    serverConn->requestName(sdbus::ServiceName{"org.librescrs.Agent.Test.Resolving"});
+
+    CardHost host;
+    auto deps = CardHost::cardDeps();
+    deps.resolving = true;
+    CardObject card(*serverConn, sdbus::ObjectPath{kCardPath}, 0u, sdbus::ObjectPath{kReaderPath}, host.core,
+                    host.launcher, std::move(deps));
+    serverConn->enterEventLoopAsync();
+
+    auto clientConn = sdbus::createSessionBusConnection();
+    clientConn->enterEventLoopAsync();
+    auto proxy = sdbus::createProxy(*clientConn, sdbus::ServiceName{"org.librescrs.Agent.Test.Resolving"},
+                                    sdbus::ObjectPath{kCardPath});
+    const sdbus::InterfaceName credentials{"org.librescrs.Agent.Credentials1"};
+
+    const auto expectRefused = [](const char* method, const std::function<void()>& call) {
+        try {
+            call();
+            ADD_FAILURE() << method << " must be refused while the card is being resolved";
+        } catch (const sdbus::Error& e) {
+            EXPECT_EQ(e.getName(), "org.librescrs.Agent.Error.UnsupportedOnThisCard") << method;
+            EXPECT_EQ(e.getMessage(), "the card is still being resolved") << method;
+        }
+    };
+    sdbus::ObjectPath op;
+    for (const char* method : {"ReadIdentity", "GetPhoto", "ReadCertificates", "ReadTokenInfo"}) {
+        expectRefused(method, [&] {
+            proxy->callMethod(method).onInterface(sdbus::InterfaceName{kCard1Iface}).storeResultsTo(op);
+        });
+    }
+    expectRefused("Sign", [&] { callSign(*proxy, makeInputMemfd(std::string_view{"\x30\x82\x01\x00", 4}), {}); });
+    expectRefused("SignBatch", [&] { callSignBatch(*proxy, makeDocuments(1), {}); });
+    expectRefused("ManagePin", [&] {
+        proxy->callMethod("ManagePin")
+            .onInterface(credentials)
+            .withArguments(std::string{"0x81"}, std::string{"change"}, std::map<std::string, sdbus::Variant>{})
+            .storeResultsTo(op);
+    });
+    expectRefused("ActivateSigningKey", [&] {
+        proxy->callMethod("ActivateSigningKey")
+            .onInterface(credentials)
+            .withArguments(std::vector<std::uint8_t>(32, 0x4B))
+            .storeResultsTo(op);
+    });
+    expectRefused("ListCredentials",
+                  [&] { proxy->callMethod("ListCredentials").onInterface(credentials).storeResultsTo(op); });
+
+    clientConn->leaveEventLoop();
+    serverConn->leaveEventLoop();
 }

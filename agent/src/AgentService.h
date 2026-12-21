@@ -117,7 +117,7 @@ private:
     // in its own blocked call frame, so nothing else has to outlive it.
     std::shared_ptr<PrompterClient> m_prompter;
     // BusExporter::post backing (built in installEventLoop). shared_ptr so an
-    // abandoned deferred-publish worker keeps it alive through the sink it
+    // abandoned card-resolution worker keeps it alive through the sink it
     // value-captured; declared before m_exporter, which shared-owns it.
     std::shared_ptr<EventLoopPoster> m_loopPoster;
     // The slim transport wire: presence snapshot + post + client-liveness + the

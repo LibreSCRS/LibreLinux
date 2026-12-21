@@ -33,21 +33,26 @@ struct CardOperationDeps
     std::string readerName;
 
     // Wire value of the read-only Card1.PreReadAuthMethod property
-    // ("None"|"Mrz"|"Can"). Resolved by PresenceModel during capability
-    // resolution and carried through here. Empty is treated as "None".
+    // ("None"|"Mrz"|"Can"), from the insertion probe. Empty reads as "None"
+    // once the card is resolved, and as "" (not known yet) while it is not.
     std::string preReadAuth;
 
     // Initial Card1.CardType value: the pluginId of the strictly
-    // highest-priority candidate, arbitrated at the same deferred point as
-    // preReadAuth above, or empty (tied candidates / not yet known -- see
-    // CardTypeArbitration.h). The CardObject re-publishes a LATER authoritative value
-    // (from a completed read) via PropertiesChanged -- this field only seeds
-    // the value at construction.
+    // highest-priority candidate, arbitrated with preReadAuth above, or empty
+    // (tied candidates / not yet known -- see CardTypeArbitration.h). A
+    // resolving card gets it when its resolution ends; the CardObject
+    // re-publishes a LATER authoritative value (from a completed read) via
+    // PropertiesChanged -- this field only seeds the value at construction.
     std::string cardType;
     // Card1.Atr: uppercase hex, no separators, the full session ATR. Known
     // synchronously before the card object is even constructed and never
     // changes for the card's lifetime -- no live-update path needed.
     std::string atrHex;
+    // Card1.Resolution at construction: true for a card exported the moment it
+    // is present, before the agent knows which plugin serves it. Its
+    // capabilities are then 0 and every method is refused until
+    // CardObject::applyResolution() ends it.
+    bool resolving{false};
 
     // Built by AgentFrontend (buildDepsForCard's callers): handed to the
     // launcher as the identity and photo reads' card-type sink. Runs on the
@@ -69,10 +74,11 @@ struct CardOperationDeps
 };
 
 // Real exported D-Bus object at /org/librescrs/Agent/card/<n>. Carries the
-// ATR-resolved capabilities and the parent reader path. Each method checks what
+// probe-resolved capabilities and the parent reader path. Each method checks what
 // only this bus can check (the capability bit, authorization, its own argument
 // decoding) and hands the operation to the agent library's OperationLauncher with
-// the channel that exports it here.
+// the channel that exports it here. A card exported while it is still being
+// resolved has no capability yet, so every method refuses it.
 class CardObject final
     : public sdbus::AdaptorInterfaces<org::librescrs::Agent::Card1_adaptor, org::librescrs::Agent::Credentials1_adaptor>
 {
@@ -94,12 +100,22 @@ public:
     // its object path (see CardOperationDeps::onCardTypeResolved's comment).
     void updateCardType(const std::string& cardType);
 
+    // End resolution: take what the insertion probe learned and emit ONE
+    // PropertiesChanged carrying Capabilities, PreReadAuthMethod, CardType
+    // (when @p cardType is known) and Resolution = "resolved". Event-loop
+    // thread only -- the thread the methods and property getters run on, so
+    // the gates never see a half-applied card. Called by AgentFrontend once
+    // it has claimed the card by its object path; a no-op on a card that is
+    // not resolving.
+    void applyResolution(std::uint32_t capabilities, std::string preReadAuth, const std::string& cardType);
+
 private:
     std::uint32_t Capabilities() override;
     sdbus::ObjectPath Reader() override;
     std::string PreReadAuthMethod() override;
     std::string CardType() override;
     std::string Atr() override;
+    std::string Resolution() override;
     sdbus::ObjectPath ReadIdentity() override;
     sdbus::ObjectPath GetPhoto() override;
     sdbus::ObjectPath ReadCertificates() override;
@@ -150,6 +166,9 @@ private:
     [[nodiscard]] bool hasIdentityCapability() const noexcept;
     [[nodiscard]] bool hasPkiCapability() const noexcept;
     [[nodiscard]] bool hasPinManagementCapability() const noexcept;
+    // The message a capability gate refuses with: "the card is still being
+    // resolved" while it is, @p withoutCapability otherwise.
+    [[nodiscard]] std::string refusal(const char* withoutCapability) const;
     // Rate-limit an authorised Credentials1 mutation (ManagePin /
     // ActivateSigningKey) through the SAME RateLimiter as Card1.Sign, BEFORE any
     // prompt. Throws RateLimited on rejection.
@@ -164,7 +183,11 @@ private:
     // hosted on). Held so the Card1 methods can build each Operation's exported
     // channel (dbus/OperationAdaptorFactory).
     sdbus::IConnection& m_connection;
+    // m_capabilities, m_resolving and m_deps.preReadAuth change only in
+    // applyResolution(), on the event-loop thread that also serves every method
+    // and property read, so they need no lock.
     std::uint32_t m_capabilities;
+    bool m_resolving;
     sdbus::ObjectPath m_reader;
     // The authorizer, rate limiter, signing configuration and credential
     // listing the methods consult before launching. Outlives this object.

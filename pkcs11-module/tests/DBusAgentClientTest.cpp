@@ -111,8 +111,11 @@ KeyRecordWire wellFormedKeyRecord(const std::vector<std::uint8_t>& identity)
 class FakeAgent
 {
 public:
-    explicit FakeAgent(sdbus::IConnection& conn, bool hasCard, const std::string& preRead)
-        : m_hasCard(hasCard), m_preRead(preRead)
+    // @p resolution: the card's Card1.Resolution, or nothing for an agent
+    // that predates the property.
+    explicit FakeAgent(sdbus::IConnection& conn, bool hasCard, const std::string& preRead,
+                       std::optional<std::string> resolution = std::nullopt)
+        : m_hasCard(hasCard), m_preRead(preRead), m_resolution(resolution.value_or(std::string{}))
     {
         m_root = sdbus::createObject(conn, sdbus::ObjectPath{kRootPath});
         // Built-in ObjectManager auto-enumerates the reader/card child objects
@@ -206,7 +209,10 @@ public:
             m_card
                 ->addVTable(sdbus::registerProperty("Capabilities").withGetter([] { return std::uint32_t{0x3}; }),
                             sdbus::registerProperty("Reader").withGetter([] { return sdbus::ObjectPath{kReader0}; }),
-                            sdbus::registerProperty("PreReadAuthMethod").withGetter([this] { return m_preRead; }),
+                            sdbus::registerProperty("PreReadAuthMethod").withGetter([this] {
+                                const std::lock_guard lk(m_propMtx);
+                                return m_preRead;
+                            }),
                             sdbus::registerMethod("ReadCertificates")
                                 .implementedAs([this] {
                                     ++m_readCalls;
@@ -214,6 +220,14 @@ public:
                                 })
                                 .withOutputParamNames("operation"))
                 .forInterface(sdbus::InterfaceName{kCardIface});
+            if (resolution) {
+                m_card
+                    ->addVTable(sdbus::registerProperty("Resolution").withGetter([this] {
+                        const std::lock_guard lk(m_propMtx);
+                        return m_resolution;
+                    }))
+                    .forInterface(sdbus::InterfaceName{kCardIface});
+            }
         }
 
         m_op = sdbus::createObject(conn, sdbus::ObjectPath{kOp0});
@@ -261,10 +275,21 @@ public:
     {
         m_refuseNextRead = true;
     }
-    // Refuse every ReadCertificates with @p errorName.
+    // Refuse every ReadCertificates with @p errorName; empty stops refusing.
     void refuseReadsWith(std::string errorName)
     {
+        const std::lock_guard lk(m_propMtx);
         m_refuseReadsWith = std::move(errorName);
+    }
+    // Change the card's Card1.Resolution and PreReadAuthMethod while it stays
+    // seated, as the agent does when it finishes recognising the card. Only a
+    // PropertiesChanged would announce it, and this client does not follow
+    // those, so nothing is emitted.
+    void resolveAs(std::string preRead)
+    {
+        const std::lock_guard lk(m_propMtx);
+        m_preRead = std::move(preRead);
+        m_resolution = "resolved";
     }
     // End every read with Operation1 @p status and @p errorCode and no
     // certificates: the holder closing the CAN window ends it Cancelled.
@@ -486,12 +511,18 @@ public:
     }
 
 private:
+    [[nodiscard]] std::string readRefusal()
+    {
+        const std::lock_guard lk(m_propMtx);
+        return m_refuseReadsWith;
+    }
+
     sdbus::ObjectPath readCertificates()
     {
         if (m_refuseNextRead.exchange(false))
             throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.CommunicationError"}, "busy"};
-        if (!m_refuseReadsWith.empty())
-            throw sdbus::Error{sdbus::Error::Name{m_refuseReadsWith}, "refused"};
+        if (const std::string refusal = readRefusal(); !refusal.empty())
+            throw sdbus::Error{sdbus::Error::Name{refusal}, "refused"};
         {
             const std::lock_guard lk(m_resultMtx);
             m_completed = false;
@@ -632,7 +663,10 @@ private:
     std::unique_ptr<sdbus::IObject> m_reader1;
     std::unique_ptr<sdbus::IObject> m_card1;
     std::atomic<bool> m_hasCard;
+    // Read on the bus thread, changed from the test's: guarded.
+    std::mutex m_propMtx;
     std::string m_preRead;
+    std::string m_resolution;
     std::string m_refuseReadsWith;
     std::atomic<std::uint32_t> m_finishStatus{0};
     std::atomic<std::uint32_t> m_finishErrorCode{0};
@@ -703,10 +737,11 @@ struct BusFixture
     std::unique_ptr<FakeAgent> fake;
 
     explicit BusFixture(bool hasCard = true, const std::string& preRead = "None",
-                        const std::function<void(FakeAgent&)>& cfg = {})
+                        const std::function<void(FakeAgent&)>& cfg = {},
+                        std::optional<std::string> resolution = std::nullopt)
     {
         serverConn = sdbus::createSessionBusConnection();
-        fake = std::make_unique<FakeAgent>(*serverConn, hasCard, preRead);
+        fake = std::make_unique<FakeAgent>(*serverConn, hasCard, preRead, std::move(resolution));
         if (cfg)
             cfg(*fake);
         serverConn->requestName(sdbus::ServiceName{kServiceName});
@@ -1091,6 +1126,51 @@ TEST(DBusAgentClient, ACardTheAgentHasNoCertificatesForIsNotAskedForAgain)
     EXPECT_TRUE(first.readers[0].certs.empty());
     (void)client.snapshot();
     EXPECT_EQ(bus.fake->readCalls(), 1);
+}
+
+// A card the agent is still recognising is not read: its PreReadAuthMethod
+// means nothing yet, so a key built from it could claim a decryption the card
+// will not do. The slot shows no key and the next query asks again; once the
+// card is resolved, its key is built from the card's own method.
+TEST(DBusAgentClient, AResolvingCardIsAskedAgainAndPublishesNoKey)
+{
+    BusFixture bus(true, "None", {}, std::string{"resolving"});
+    DBusAgentClient client;
+    auto first = client.snapshot();
+    ASSERT_EQ(first.readers.size(), 1u);
+    EXPECT_TRUE(first.readers[0].hasCard);
+    EXPECT_TRUE(first.readers[0].certs.empty()) << "no key for a card that is still being resolved";
+    EXPECT_EQ(bus.fake->readCalls(), 0) << "the agent is not asked to read a card it is still resolving";
+    const int listingsAfterFirst = bus.fake->listings();
+
+    // The agent finishes: a Can card. No InterfacesAdded/Removed in between.
+    bus.fake->resolveAs("Can");
+    auto second = client.snapshot();
+    EXPECT_GT(bus.fake->listings(), listingsAfterFirst) << "a snapshot with a resolving card is not kept";
+    ASSERT_EQ(second.readers.size(), 1u);
+    ASSERT_EQ(second.readers[0].certs.size(), 1u);
+    EXPECT_TRUE(second.readers[0].certs[0].canSign);
+    EXPECT_FALSE(second.readers[0].certs[0].canDecrypt) << "the key follows the resolved Can, not the earlier value";
+    EXPECT_EQ(bus.fake->readCalls(), 1);
+}
+
+// The agent refuses every method while it resolves a card, with the same
+// error a card without certificates gets. That refusal must not stand for
+// the card: once it is resolved, the next query reads it.
+TEST(DBusAgentClient, AResolvingCardIsNeverSettledByARefusal)
+{
+    BusFixture bus(
+        true, "", [](FakeAgent& f) { f.refuseReadsWith(kErrUnsupportedOnThisCard); }, std::string{"resolving"});
+    DBusAgentClient client;
+    auto first = client.snapshot();
+    ASSERT_EQ(first.readers.size(), 1u);
+    EXPECT_TRUE(first.readers[0].certs.empty());
+
+    bus.fake->refuseReadsWith({});
+    bus.fake->resolveAs("None");
+    auto second = client.snapshot(); // no InterfacesAdded/Removed in between
+    ASSERT_EQ(second.readers.size(), 1u);
+    EXPECT_EQ(second.readers[0].certs.size(), 1u) << "the resolved card is read";
 }
 
 // A read that failed on the way to the card says nothing about the card: the
