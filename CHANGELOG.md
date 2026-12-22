@@ -325,6 +325,17 @@ and its secure PIN/CAN entry prompter, plus a client PKCS#11 module.
 
 ### Fixed
 
+- **The end-to-end sign proof and its prompt helper no longer send a PIN to
+  the wrong key.** The sign proof now requires the certificate to be named (a
+  full identity or a prefix that picks exactly one) and stops before any sign
+  call when the name matches none, several, or a certificate that cannot
+  sign, instead of taking the first. The helper that answers PIN prompts for
+  these runs now answers by the PIN's identity: one variable per PIN (user,
+  signature), each bound to that PIN's identity, and only for a request to
+  use or change the PIN. It never sends a PUK. It cancels any other request
+  and answers each PIN identity once per run, so a PIN the card rejected is
+  not sent again.
+
 - **A PKCS#11 object handle stays with its object, and is never given to
   another.** A handle was the object's place in the card's listing, so the
   same card listed in another order, or another card in the same reader, gave

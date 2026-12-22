@@ -11,9 +11,10 @@
 # sets a PIN and never creates the safety gate file — that is the caller's job,
 # immediately around the one operation it wants to authorize.
 #
-# Secrets are inherited, not invented: whatever LIBRESCRS_SIGN_PIN / LIBRESCRS_CAN
-# / LIBRESCRS_MRZ / LIBRESCRS_PROMPTER_GATE the operator exports before running
-# this script is propagated into the private bus for the auto-prompter to read.
+# Secrets are inherited, not invented: whatever the operator exports before
+# running this script is propagated into the private bus for the auto-prompter
+# to read: LIBRESCRS_TEST_PIN and LIBRESCRS_TEST_SIGN_PIN (each with its
+# *_ID), LIBRESCRS_CAN, LIBRESCRS_MRZ, LIBRESCRS_PROMPTER_GATE.
 #
 # Usage:
 #   ./launch-e2e.sh                 # bring up agent + auto-prompter, block

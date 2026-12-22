@@ -21,7 +21,8 @@ trap 'rm -f "${LIBRESCRS_PROMPTER_GATE}"' EXIT
 
 dbus-run-session -- bash -c '
   set -euo pipefail
-  export LIBRESCRS_SIGN_PIN="'"${DUMMY_SECRET}"'"
+  export LIBRESCRS_TEST_SIGN_PIN="'"${DUMMY_SECRET}"'"
+  export LIBRESCRS_TEST_SIGN_PIN_ID="pin:probe"
   export LIBRESCRS_PROMPTER_GATE="'"${LIBRESCRS_PROMPTER_GATE}"'"
 
   "'"${HERE}"'/auto-prompter" &

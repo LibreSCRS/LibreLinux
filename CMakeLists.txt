@@ -227,3 +227,8 @@ option(LIBRELINUX_BUILD_PROMPTER_KDE "Build the KDE pinentry prompter" ON)
 if(LIBRELINUX_BUILD_PROMPTER_KDE)
     add_subdirectory(prompter)
 endif()
+
+# Tests of the e2e tools' decision logic (the tools stay outside this build).
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

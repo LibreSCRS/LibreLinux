@@ -14,6 +14,13 @@
 // run proves which level the agent resolves on its own. Setting it pins one,
 // which is the control case.
 //
+// CERTIFICATE: required, never defaulted. Name it as argv[1] or
+// LIBRESCRS_CERT_ID: a full identity or a prefix that picks exactly one
+// certificate. A selector that matches nothing, matches several, or matches a
+// certificate that cannot sign ends the run BEFORE any sign call, so a PIN try
+// is never spent on a key nobody chose. With LIBRESCRS_DISCOVER_ONLY=1 and no
+// selector the run lists the certificates (no PIN) so the operator can pick.
+//
 // SAFETY: performs EXACTLY ONE Sign call (one PIN use). Never retries a sign on
 // failure. Secrets are never touched by this client — they live only in the
 // auto-prompter's env and are released across the SCM_RIGHTS memfd wire. The
@@ -22,6 +29,7 @@
 // single Sign, and served by the auto-prompter while the gate file exists.
 
 #include "CertificateRead.h" // pkcs11-module/src: the module's own certificate read
+#include "e2e-logic.h"       // which certificate is signed with
 
 #include <sdbus-c++/sdbus-c++.h>
 
@@ -151,12 +159,18 @@ int main(int argc, char** argv)
 {
     const std::string readerSubstr = envOr("LIBRESCRS_READER_SUBSTR", "");
     const std::string outDir = envOr("LIBRESCRS_OUT_DIR", "/tmp/librescrs-e2e");
-    // No certificate is baked in: a default would pin one operator's own card.
-    // Unset means "take the first signing certificate the card offers".
-    const std::string prefCertPrefix = envOr("LIBRESCRS_CERT_PREFIX", "");
-    std::string forcedCertId = envOr("LIBRESCRS_CERT_ID", "");
+    // No certificate is baked in or defaulted: the operator names one.
+    const bool discoverOnly = !envOr("LIBRESCRS_DISCOVER_ONLY", "").empty();
+    std::string selector = envOr("LIBRESCRS_CERT_ID", "");
     if (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') {
-        forcedCertId = argv[1]; // optional runtime override (non-secret)
+        selector = argv[1]; // runtime override (non-secret)
+    }
+    if (selector.empty() && !discoverOnly) {
+        std::fprintf(stderr,
+                     "[proof] FATAL: no certificate named. Pass a full certificate identity or a unique prefix as the "
+                     "first argument, or set LIBRESCRS_CERT_ID. LIBRESCRS_DISCOVER_ONLY=1 "
+                     "lists the card's certificates without using a PIN.\n");
+        return 2;
     }
     ::mkdir(outDir.c_str(), 0700);
     const std::string docPath = outDir + "/sign-doc.txt";
@@ -252,69 +266,80 @@ int main(int argc, char** argv)
     auto card = sdbus::createProxy(*conn, sdbus::ServiceName{kAgentSvc}, sdbus::ObjectPath{cardPath});
 
     // ---- 2. Resolve the signing certId ---------------------------------------
-    std::string certId = forcedCertId;
-    if (certId.empty()) {
-        // CAN-only (PACE), no PIN: this read is safe to run (and, if needed, retry).
-        // Collected the way the PKCS#11 module collects it (CertificateRead.h):
-        // a read that ended before this client could subscribe is still read.
-        LibreSCRS::Pkcs11Agent::CertificateRead read;
-        try {
-            read = LibreSCRS::Pkcs11Agent::readCertificates(*conn, sdbus::ObjectPath{cardPath});
-        } catch (const sdbus::Error& e) {
-            std::fprintf(stderr, "[proof] FATAL: certificate read failed: %s: %s\n", e.getName().c_str(),
-                         e.getMessage().c_str());
-            return 13;
-        }
-        std::fprintf(stderr, "[proof] ReadCertificates op = %s\n", read.operation.c_str());
-        if (read.timedOut) {
-            std::fprintf(stderr, "[proof] FATAL: certificate read timed out (%llds)\n",
-                         static_cast<long long>(LibreSCRS::Pkcs11Agent::kCertificateReadBudget.count()));
-            return 14;
-        }
-        if (!read.ok()) {
-            std::fprintf(stderr, "[proof] FATAL: certificate read failed status=%u errorCode=%u msg=\"%s\"\n",
-                         read.status, read.errorCode, read.message.c_str());
-            return 14;
-        }
-        const auto& certs = read.certificates;
-        std::fprintf(stderr, "[proof] certificates: %zu\n", certs.size());
-        std::string firstSigning;
-        std::string prefMatch;
-        for (const auto& e : certs) {
-            const std::string& id = e.get<0>();
-            const bool signing = e.get<1>();
-            const std::uint32_t ku = e.get<3>();
-            const auto& chainCns = e.get<5>();
-            const std::string leaf = chainCns.empty() ? std::string{} : chainCns.front();
-            std::fprintf(stderr, "[proof]   cert id=%s  signingCapable=%s  keyUsageBits=0x%x  leafCN=\"%s\"\n",
-                         id.c_str(), signing ? "yes" : "no", ku, leaf.c_str());
-            if (signing) {
-                if (firstSigning.empty()) {
-                    firstSigning = id;
-                }
-                // Guarded on non-empty: rfind("", 0) matches everything, which
-                // would report the first certificate as a "prefix-match".
-                if (!prefCertPrefix.empty() && prefMatch.empty() && id.rfind(prefCertPrefix, 0) == 0) {
-                    prefMatch = id;
-                }
-            }
-        }
-        certId = !prefMatch.empty() ? prefMatch : firstSigning;
-        if (certId.empty()) {
-            std::fprintf(stderr, "[proof] FATAL: no signingCapable certificate found\n");
-            return 15;
-        }
-        std::fprintf(stderr, "[proof] chosen signing certId = %s  (%s)\n", certId.c_str(),
-                     !prefMatch.empty() ? "prefix-match" : "first-signing");
-    } else {
-        std::fprintf(stderr, "[proof] using forced certId = %s\n", certId.c_str());
+    // CAN-only (PACE), no PIN: this read is safe to run (and, if needed, retry).
+    // Collected the way the PKCS#11 module collects it (CertificateRead.h):
+    // a read that ended before this client could subscribe is still read. It
+    // always runs: a selector is checked against what the card really offers
+    // before anything can use a PIN.
+    LibreSCRS::Pkcs11Agent::CertificateRead read;
+    try {
+        read = LibreSCRS::Pkcs11Agent::readCertificates(*conn, sdbus::ObjectPath{cardPath});
+    } catch (const sdbus::Error& e) {
+        std::fprintf(stderr, "[proof] FATAL: certificate read failed: %s: %s\n", e.getName().c_str(),
+                     e.getMessage().c_str());
+        return 13;
+    }
+    std::fprintf(stderr, "[proof] ReadCertificates op = %s\n", read.operation.c_str());
+    if (read.timedOut) {
+        std::fprintf(stderr, "[proof] FATAL: certificate read timed out (%llds)\n",
+                     static_cast<long long>(LibreSCRS::Pkcs11Agent::kCertificateReadBudget.count()));
+        return 14;
+    }
+    if (!read.ok()) {
+        std::fprintf(stderr, "[proof] FATAL: certificate read failed status=%u errorCode=%u msg=\"%s\"\n", read.status,
+                     read.errorCode, read.message.c_str());
+        return 14;
+    }
+    const auto& certs = read.certificates;
+    std::fprintf(stderr, "[proof] certificates: %zu\n", certs.size());
+    std::vector<LibreLinux::E2eLogic::CertCandidate> candidates;
+    for (const auto& e : certs) {
+        const std::string& id = e.get<0>();
+        const bool signing = e.get<1>();
+        const std::uint32_t ku = e.get<3>();
+        const auto& chainCns = e.get<5>();
+        const std::string leaf = chainCns.empty() ? std::string{} : chainCns.front();
+        std::fprintf(stderr, "[proof]   cert id=%s  signingCapable=%s  keyUsageBits=0x%x  leafCN=\"%s\"\n", id.c_str(),
+                     signing ? "yes" : "no", ku, leaf.c_str());
+        candidates.push_back({id, signing});
     }
 
     // Discover-only mode: validate all D-Bus plumbing (session connect, managed
-    // objects, cert read/deserialize) WITHOUT the counter-limited PIN sign. Used
-    // to de-risk before the one real sign attempt.
-    if (!envOr("LIBRESCRS_DISCOVER_ONLY", "").empty()) {
-        std::fprintf(stderr, "[proof] DISCOVER_ONLY set — stopping before Sign (no PIN used)\n");
+    // objects, cert read/deserialize) WITHOUT the counter-limited PIN sign. A
+    // selector, when given, is still checked below.
+    if (discoverOnly && selector.empty()) {
+        std::fprintf(stderr, "[proof] DISCOVER_ONLY set, no certificate named -- listed, stopping (no PIN used)\n");
+        std::printf("DISCOVER_OK certificates=%zu reader=%s\n", certs.size(), cardReaderName.c_str());
+        return 0;
+    }
+
+    const auto choice = LibreLinux::E2eLogic::selectCertificate(candidates, selector);
+    switch (choice.result) {
+    case LibreLinux::E2eLogic::CertSelection::Chosen:
+        break;
+    case LibreLinux::E2eLogic::CertSelection::NoMatch:
+        std::fprintf(stderr, "[proof] FATAL: \"%s\" matches no certificate on the card -- nothing was signed\n",
+                     selector.c_str());
+        return 3;
+    case LibreLinux::E2eLogic::CertSelection::Ambiguous:
+        std::fprintf(
+            stderr,
+            "[proof] FATAL: \"%s\" matches more than one certificate; give a longer prefix -- nothing was signed\n",
+            selector.c_str());
+        return 3;
+    case LibreLinux::E2eLogic::CertSelection::NotSigning:
+        std::fprintf(stderr, "[proof] FATAL: certificate %s is not signing-capable -- nothing was signed\n",
+                     choice.id.c_str());
+        return 3;
+    case LibreLinux::E2eLogic::CertSelection::NoSelector:
+        std::fprintf(stderr, "[proof] FATAL: no certificate named -- nothing was signed\n");
+        return 2;
+    }
+    const std::string certId = choice.id;
+    std::fprintf(stderr, "[proof] chosen signing certId = %s  (selector \"%s\")\n", certId.c_str(), selector.c_str());
+
+    if (discoverOnly) {
+        std::fprintf(stderr, "[proof] DISCOVER_ONLY set -- stopping before Sign (no PIN used)\n");
         std::printf("DISCOVER_OK certId=%s reader=%s\n", certId.c_str(), cardReaderName.c_str());
         return 0;
     }

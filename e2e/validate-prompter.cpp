@@ -9,13 +9,19 @@
 //
 //   Test A (gate absent)  -> RequestSecret("pin") must return status="cancelled"
 //                            with a 0-byte memfd (fail-safe, no secret leaked).
-//   Test B (gate present) -> RequestSecret("pin") must return status="ok", a
+//   With the gate open, and BEFORE the one answer, so that each refusal can
+//   only come from its own guard (never from "already answered"):
+//   Test B (attempt 2)    -> cancelled: a retry context is never answered.
+//   Test C (other purpose)-> cancelled: only purpose "use" is answered.
+//   Test D (other pin_id) -> cancelled: only the named PIN identity is answered.
+//   Test E (the request)  -> RequestSecret("pin") must return status="ok", a
 //                            memfd whose bytes == the DUMMY secret (argv[1],
 //                            e.g. "contract-probe-not-a-pin") and whose size
 //                            <= kMaxSecretBytes (8 KiB),
 //                            sealed EXACTLY F_SEAL_SHRINK|GROW|WRITE with
 //                            F_SEAL_SEAL NOT set — the contract the agent's
 //                            SecretMemfdReader + shared creator define.
+//   Test F (same pin_id)  -> cancelled: an identity is answered once.
 //
 // Usage: validate-prompter <expected-dummy-pin>
 //   env LIBRESCRS_PROMPTER_GATE selects the gate file the validator toggles
@@ -112,27 +118,71 @@ int main(int argc, char** argv)
     conn->enterEventLoopAsync();
     PrompterProxy proxy(*conn);
 
+    // The request a sign-PIN prompt carries: the auto-prompter answers by the
+    // PIN's identity, so an empty option dict is not answered. validate.sh sets
+    // the matching LIBRESCRS_TEST_SIGN_PIN and LIBRESCRS_TEST_SIGN_PIN_ID.
+    const auto signPinRequest = [](std::uint32_t attempt) {
+        std::map<std::string, sdbus::Variant> o;
+        o[LibreLinux::PrompterWire::kOptPurpose] = sdbus::Variant{
+            std::string{LibreLinux::PrompterWire::purposeToken(LibreLinux::PrompterWire::PromptPurpose::Use)}};
+        o[LibreLinux::PrompterWire::kOptPinKind] = sdbus::Variant{std::string{"sign"}};
+        o[LibreLinux::PrompterWire::kOptPinId] = sdbus::Variant{std::string{"pin:probe"}};
+        if (attempt > 1) {
+            o[LibreLinux::PrompterWire::kOptAttempt] = sdbus::Variant{attempt};
+        }
+        return o;
+    };
+
     // ---- Test A: gate ABSENT -> cancelled, empty memfd -------------------
     std::fprintf(stderr, "[validate] Test A: gate absent -> expect cancelled\n");
     ::unlink(gate.c_str());
     {
-        auto [status, fd, msg] = proxy.RequestSecret("pin", {});
+        auto [status, fd, msg] = proxy.RequestSecret("pin", signPinRequest(1));
         check(status == "cancelled", "status == \"cancelled\" when gate absent");
         struct ::stat st{};
         const bool ok = fd.isValid() && ::fstat(fd.get(), &st) == 0;
         check(ok && st.st_size == 0, "cancelled reply carries a 0-byte memfd (no secret leaked)");
     }
 
-    // ---- Test B: gate PRESENT -> ok, bytes == dummy pin, seals correct ---
-    std::fprintf(stderr, "[validate] Test B: gate present -> expect ok + sealed \"%s\"\n", expectedPin.c_str());
+    // The gate opens here: every refusal below must come from its own guard,
+    // not from a PIN that was already answered, so they run BEFORE the answer.
+    std::fprintf(stderr, "[validate] gate present from here on\n");
     {
         const int gfd = ::open(gate.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
         if (gfd >= 0) {
             ::close(gfd);
         }
     }
+
+    // ---- Test B: a retry context is cancelled ----------------------------
+    std::fprintf(stderr, "[validate] Test B: attempt 2 -> expect cancelled\n");
     {
-        auto [status, fd, msg] = proxy.RequestSecret("pin", {});
+        auto [status, fd, msg] = proxy.RequestSecret("pin", signPinRequest(2));
+        check(status == "cancelled", "status == \"cancelled\" on attempt 2");
+    }
+
+    // ---- Test C: a purpose other than use is cancelled -------------------
+    std::fprintf(stderr, "[validate] Test C: purpose activate_key -> expect cancelled\n");
+    {
+        auto other = signPinRequest(1);
+        other[LibreLinux::PrompterWire::kOptPurpose] = sdbus::Variant{std::string{"activate_key"}};
+        auto [status, fd, msg] = proxy.RequestSecret("pin", other);
+        check(status == "cancelled", "status == \"cancelled\" for a purpose other than use");
+    }
+
+    // ---- Test D: a PIN of another identity is cancelled ------------------
+    std::fprintf(stderr, "[validate] Test D: another pin_id -> expect cancelled\n");
+    {
+        auto other = signPinRequest(1);
+        other[LibreLinux::PrompterWire::kOptPinId] = sdbus::Variant{std::string{"pin:other"}};
+        auto [status, fd, msg] = proxy.RequestSecret("pin", other);
+        check(status == "cancelled", "status == \"cancelled\" for a PIN the variables do not name");
+    }
+
+    // ---- Test E: gate PRESENT -> ok, bytes == dummy pin, seals correct ---
+    std::fprintf(stderr, "[validate] Test E: gate present -> expect ok + sealed \"%s\"\n", expectedPin.c_str());
+    {
+        auto [status, fd, msg] = proxy.RequestSecret("pin", signPinRequest(1));
         check(status == "ok", "status == \"ok\" when gate present + pin env set");
         check(msg.empty(), "user_message is empty on ok");
 
@@ -157,6 +207,16 @@ int main(int argc, char** argv)
         } else {
             check(false, "secret_fd is a valid fd on ok");
         }
+    }
+
+    // ---- Test F: the same PIN identity asked again is cancelled ----------
+    std::fprintf(stderr, "[validate] Test F: same pin_id again, gate present -> expect cancelled\n");
+    {
+        auto [status, fd, msg] = proxy.RequestSecret("pin", signPinRequest(1));
+        check(status == "cancelled", "status == \"cancelled\" on a second request for one identity");
+        struct ::stat st{};
+        const bool ok = fd.isValid() && ::fstat(fd.get(), &st) == 0;
+        check(ok && st.st_size == 0, "the cancelled reply carries a 0-byte memfd");
     }
 
     // Cleanup: never leave the gate open.

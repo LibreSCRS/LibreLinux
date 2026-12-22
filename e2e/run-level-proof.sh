@@ -5,10 +5,11 @@
 # but it SEEDS THE AGENT CONFIG first so the run can prove which level the
 # agent resolves for a request that carries none.
 #
-# Secrets are inherited from the caller env (LIBRESCRS_SIGN_PIN) and never
-# appear on a command line.
+# Secrets are inherited from the caller env (LIBRESCRS_TEST_SIGN_PIN and its
+# _ID variable) and never appear on a command line.
 #
-#   Usage: LIBRESCRS_SIGN_PIN=xxxx PROOF_DEFAULT_LEVEL=b-lta \
+#   Usage: LIBRESCRS_TEST_SIGN_PIN=xxxx LIBRESCRS_TEST_SIGN_PIN_ID=<pin_id> \
+#          LIBRESCRS_CERT_ID=<cert> PROOF_DEFAULT_LEVEL=b-lta \
 #          [PROOF_TSA_URL=https://...] ./run-level-proof.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

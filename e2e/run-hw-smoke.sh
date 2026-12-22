@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Self-contained through-the-agent HW smoke runner: brings up a private session
 # bus with the agent daemon + headless auto-prompter, arms the PIN gate ONLY
-# around the one test, runs it, disarms, tears down. Secrets (LIBRESCRS_SIGN_PIN
-# / LIBRESCRS_CAN / LIBRESCRS_MRZ) are inherited from the caller env — never
+# around the one test, runs it, disarms, tears down. Secrets
+# (LIBRESCRS_TEST_PIN and LIBRESCRS_TEST_SIGN_PIN, each with its *_ID variable,
+# and LIBRESCRS_CAN / LIBRESCRS_MRZ) are inherited from the caller env -- never
 # passed on a command line.
-#   Usage: LIBRESCRS_SIGN_PIN=xxxx ./run-hw-smoke.sh <test-binary> [gtest_filter]
+#   Usage: LIBRESCRS_TEST_SIGN_PIN=xxxx LIBRESCRS_TEST_SIGN_PIN_ID=<pin_id> \
+#          ./run-hw-smoke.sh <test-binary> [gtest_filter]
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/.." && pwd)"

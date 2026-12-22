@@ -25,6 +25,7 @@ CscaImportDbusTest 28
 DBusAgentClientContractTest 33
 DBusAgentClientTest 59
 DBusServiceTest 24
+E2eToolsLogicTest 20
 EnvPrompterServiceTest 15
 GrantGateTest 3
 HostOperationOwnershipTest 3
