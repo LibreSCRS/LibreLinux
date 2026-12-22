@@ -220,6 +220,62 @@ struct BusContractTraits
         });
     }
 
+    using Script = std::function<void(F::FakeAgent&)>;
+
+    static std::unique_ptr<Harness> servingScripted(std::vector<Script> steps)
+    {
+        return make([steps = std::move(steps)](F::FakeAgent& fake) {
+            for (const auto& step : steps)
+                step(fake);
+        });
+    }
+
+    // setKeyFacts() and setAlwaysAuthenticate() write the record and cert-info
+    // alike; scriptCertKeyFacts() then overrides cert-info alone.
+    static Script scriptKeyFacts(LibreSCRS::Agent::KeyType type, bool canDerive, bool alwaysAuthenticate)
+    {
+        return [=](F::FakeAgent& fake) {
+            const bool ec = type == LibreSCRS::Agent::KeyType::Ec;
+            fake.setKeyFacts(ec ? ecKeyId() : std::vector<std::uint8_t>{0x01},
+                             std::string{LibreSCRS::Agent::keyTypeToken(type)}, ec ? 384U : 2048U, canDerive);
+            fake.setAlwaysAuthenticate(alwaysAuthenticate);
+        };
+    }
+
+    static Script scriptCertKeyFacts(LibreSCRS::Agent::KeyType type, bool canDerive, bool alwaysAuthenticate)
+    {
+        return [=](F::FakeAgent& fake) {
+            fake.setCertKeyFacts(std::string{LibreSCRS::Agent::keyTypeToken(type)}, canDerive, alwaysAuthenticate);
+        };
+    }
+
+    // An unset key is one of the certificate's own: the served key's identity
+    // with its first byte 0xA5, so it differs from the served key in its first
+    // byte, and its last byte the DER's, so two such certificates differ too.
+    static Script scriptCertificate(LibreSCRS::Agent::CertPairing pairing,
+                                    std::optional<LibreSCRS::Agent::KeyIdentityBytes> keyIdentity,
+                                    std::vector<std::uint8_t> keyId, std::vector<std::uint8_t> der)
+    {
+        return [=](F::FakeAgent& fake) {
+            std::optional<std::vector<std::uint8_t>> key;
+            if (LibreSCRS::Agent::offersKey(pairing)) {
+                if (keyIdentity) {
+                    key = std::vector<std::uint8_t>(keyIdentity->begin(), keyIdentity->end());
+                } else {
+                    key = F::kKeyIdentity;
+                    key->front() = 0xA5;
+                    key->back() = der.back();
+                }
+            }
+            fake.addCertificate(der, pairing, key, keyId);
+        };
+    }
+
+    static int publicKeyReads(const Harness& h)
+    {
+        return h.bus->fake->publicKeyCalls();
+    }
+
     static std::unique_ptr<Harness> unreachable()
     {
         // The session bus is there; nobody owns the agent's name on it. That is

@@ -341,11 +341,23 @@ public:
             m_keyRecord.erase(key);
     }
     // Serve a second certificate, "cert-second", offering the key @p identity
-    // beside a well-formed record of it.
+    // beside a well-formed record of it; the served key's identity makes two
+    // certificates of one key, which the listing describes once.
     void serveASecondCertificate(std::vector<std::uint8_t> identity)
     {
         const std::lock_guard lk(m_resultMtx);
         m_secondKeyIdentity = std::move(identity);
+    }
+    // What the served certificate's cert-info says of its key: the family
+    // token, the size, whether the agent derives with it and the card's
+    // per-operation PIN rule. Default: "RSA", 2048, no, no.
+    void setCertKeyFacts(std::string keyType, std::uint32_t bits, bool canDerive, bool alwaysAuthenticate)
+    {
+        const std::lock_guard lk(m_resultMtx);
+        m_certKeyType = std::move(keyType);
+        m_certKeyBits = bits;
+        m_certCanDerive = canDerive;
+        m_certAlwaysAuthenticate = alwaysAuthenticate;
     }
     // Serve the listing with no key record at all.
     void serveNoKeyRecord()
@@ -599,6 +611,10 @@ private:
         CertResultEntry second = e;
         {
             const std::lock_guard lk(m_resultMtx);
+            e.get<7>() = m_certAlwaysAuthenticate;
+            e.get<9>() = m_certKeyType;
+            e.get<10>() = m_certKeyBits;
+            e.get<11>() = m_certCanDerive;
             e.get<12>() = m_pairing;
             e.get<13>() = m_certKeyIdentity;
             if (m_secondKeyIdentity.empty())
@@ -616,7 +632,7 @@ private:
         std::vector<KeyRecordWire> out;
         if (m_serveKeyRecord)
             out.push_back(m_keyRecord);
-        if (!m_secondKeyIdentity.empty())
+        if (!m_secondKeyIdentity.empty() && m_secondKeyIdentity != kKeyBytes)
             out.push_back(wellFormedKeyRecord(m_secondKeyIdentity));
         return out;
     }
@@ -723,6 +739,10 @@ private:
     std::vector<KeyRecordWire> m_lastKeys;
     std::string m_pairing{"proven"};
     std::vector<std::uint8_t> m_certKeyIdentity = kKeyBytes;
+    std::string m_certKeyType{"RSA"};
+    std::uint32_t m_certKeyBits = 2048;
+    bool m_certCanDerive = false;
+    bool m_certAlwaysAuthenticate = false;
     bool m_serveKeyRecord = true;
     // The served key's record.
     KeyRecordWire m_keyRecord = wellFormedKeyRecord(kKeyBytes);
@@ -1299,6 +1319,66 @@ TEST(DBusAgentClient, CanSignPssComesFromTheKeysArgument)
         ASSERT_NE(cert, nullptr) << signsPss;
         EXPECT_EQ(cert->canSignPss, signsPss);
     }
+}
+
+// Whether the agent derives with a key, and the card's per-operation PIN rule,
+// come from the key's record whatever the certificate's entry says; the key's
+// family and size stay the certificate's.
+TEST(DBusAgentClient, DeriveAndAlwaysAuthenticateComeFromTheKeyRecord)
+{
+    for (const bool record : {true, false}) {
+        BusFixture bus(true, "None", [record](FakeAgent& f) {
+            f.setCertKeyFacts("EC", 384, !record, !record);
+            f.setKeyRecordEntry("key_type", sdbus::Variant{std::string{"RSA"}});
+            f.setKeyRecordEntry("key_bits", sdbus::Variant{std::uint32_t{2048}});
+            f.setKeyRecordEntry("can_derive", sdbus::Variant{record});
+            f.setKeyRecordEntry("always_authenticate", sdbus::Variant{record});
+        });
+        DBusAgentClient client;
+        const auto snap = client.snapshot();
+        const auto* cert = theOnlyCertificate(snap);
+        ASSERT_NE(cert, nullptr) << record;
+        EXPECT_EQ(cert->keyType, LibreSCRS::Agent::KeyType::Ec) << record;
+        EXPECT_EQ(cert->keyBits, 384u) << record;
+        EXPECT_EQ(cert->canDerive, record) << "record=" << record;
+        EXPECT_EQ(cert->alwaysAuthenticate, record) << "record=" << record;
+    }
+}
+
+// A certificate the agent could not match to a key is listed without one,
+// under its own CKA_ID and label; it makes no pair.
+TEST(DBusAgentClient, AMismatchedCertificateIsListedWithoutAKey)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) {
+        f.setSubjectCn("Fake Holder");
+        f.nameTheKeyAs("keyMismatch", {});
+    });
+    DBusAgentClient client;
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    EXPECT_TRUE(snap.readers[0].certs.empty());
+    ASSERT_EQ(snap.readers[0].certsWithoutKey.size(), 1u);
+    const CertObject& only = snap.readers[0].certsWithoutKey.front();
+    EXPECT_EQ(only.certId, "cert-abc");
+    EXPECT_EQ(only.ckaId, (std::vector<std::uint8_t>{0x01}));
+    EXPECT_EQ(only.label, "Fake Holder");
+}
+
+// Two certificates of one key name that one key: both pairs carry its
+// identity, and its public half is one read.
+TEST(DBusAgentClient, TwoCertificatesOfOneKeyNameOneKey)
+{
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.serveASecondCertificate(kKeyBytes); });
+    DBusAgentClient client;
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 2u);
+    EXPECT_TRUE(snap.readers[0].certsWithoutKey.empty());
+    for (const CertEntry& e : snap.readers[0].certs) {
+        EXPECT_EQ(e.keyIdentity, kKey) << e.certId;
+        ASSERT_TRUE(client.publicKey(kReader0, e.keyIdentity, LibreSCRS::Agent::KeyType::Rsa).has_value());
+    }
+    EXPECT_EQ(bus.fake->publicKeyArguments(), std::vector<std::vector<std::uint8_t>>{kKeyBytes});
 }
 
 // Listing the slots asks Pkcs11_1 nothing: the key records carry every fact a

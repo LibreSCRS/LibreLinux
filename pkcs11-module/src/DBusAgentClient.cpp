@@ -75,6 +75,8 @@ struct KeyRecordFacts
     bool activationPending = false;
     bool activatable = false;
     bool canSignPss = false;
+    bool canDerive = false;
+    bool alwaysAuthenticate = false;
 };
 
 // The D-Bus type of every entry a key record may carry. An entry of another
@@ -135,7 +137,9 @@ std::optional<KeyRecordFacts> keyRecordFacts(const KeyRecordWire& record)
     return KeyRecordFacts{.identity = *identity,
                           .activationPending = recordEntry<bool>(record, "activation_pending"),
                           .activatable = recordEntry<bool>(record, "activatable"),
-                          .canSignPss = recordEntry<bool>(record, "can_sign_pss")};
+                          .canSignPss = recordEntry<bool>(record, "can_sign_pss"),
+                          .canDerive = recordEntry<bool>(record, "can_derive"),
+                          .alwaysAuthenticate = recordEntry<bool>(record, "always_authenticate")};
 }
 
 // A card's listing as the transport-neutral certificates certEntryFrom()
@@ -178,17 +182,17 @@ std::optional<std::vector<NeutralCert>> neutralCertsFrom(const std::vector<CertR
         cert.certId = e.get<0>();
         cert.signingCapable = e.get<1>();
         cert.keyUsageBits = e.get<3>();
-        cert.alwaysAuthenticate = e.get<7>();
         cert.keyId = e.get<8>();
         cert.keyType = LibreSCRS::Agent::keyTypeFromToken(e.get<9>());
         cert.keyBits = e.get<10>();
-        cert.canDerive = e.get<11>();
         if (named) {
             if (const auto it = records.find(*named); it != records.end()) {
                 cert.key = NeutralKey{.identity = it->second.identity,
                                       .activationPending = it->second.activationPending,
                                       .activatable = it->second.activatable,
-                                      .canSignPss = it->second.canSignPss};
+                                      .canSignPss = it->second.canSignPss,
+                                      .canDerive = it->second.canDerive,
+                                      .alwaysAuthenticate = it->second.alwaysAuthenticate};
             }
         }
         const auto& fields = e.get<2>();
@@ -589,8 +593,12 @@ AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& comp
                 for (const auto& cert : *listing) {
                     if (cert.key)
                         offered.insert(cert.key->identity);
+                    // A certificate that makes no pair is still listed, as
+                    // the socket transport lists it.
                     if (auto entry = certEntryFrom(cert, preAuth))
                         reader.certs.push_back(std::move(*entry));
+                    else
+                        reader.certsWithoutKey.push_back(certObjectFrom(cert));
                 }
             } else {
                 // A listing the socket transport would refuse is refused

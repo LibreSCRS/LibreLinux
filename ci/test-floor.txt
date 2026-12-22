@@ -22,8 +22,8 @@ Config1Test 6
 ConfigPathsTest 8
 CredentialsDbusTest 26
 CscaImportDbusTest 28
-DBusAgentClientContractTest 28
-DBusAgentClientTest 56
+DBusAgentClientContractTest 33
+DBusAgentClientTest 59
 DBusServiceTest 24
 EnvPrompterServiceTest 15
 GrantGateTest 3

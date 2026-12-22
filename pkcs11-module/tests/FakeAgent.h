@@ -20,14 +20,18 @@
 #include "AgentInterfaceNames.h" // shared service/path/interface names
 #include "CertResultWire.h"      // shared CertResultEntry — no drift from the consumer
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
+
 #include <sdbus-c++/sdbus-c++.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -65,6 +69,8 @@ inline constexpr const char* kCertId = "cert-abc";
 // The identity of the key the served certificate offers (32 bytes, as the
 // agent names a key); a key method naming any other answers KeyNotFound.
 inline const std::vector<std::uint8_t> kKeyIdentity(32, 0x4B);
+// The subject CN of every certificate addCertificate() adds.
+inline constexpr const char* kOtherHolder = "Another Holder";
 
 // A known RSA public key the fake serves over Pkcs11_1.PublicKey: a 256-byte
 // (2048-bit) big-endian modulus whose top byte is non-zero (the CKA_* unpadded
@@ -93,9 +99,13 @@ public:
         m_root
             ->addVTable(
                 sdbus::registerMethod("CertDer")
-                    .implementedAs([this](sdbus::ObjectPath, std::string) -> std::vector<std::uint8_t> {
+                    .implementedAs([this](sdbus::ObjectPath, std::string certId) -> std::vector<std::uint8_t> {
                         if (!m_certDerError.empty())
                             throw sdbus::Error{sdbus::Error::Name{m_certDerError}, "certder err"};
+                        for (const auto& extra : m_extraCerts) {
+                            if (extra.certId == certId)
+                                return extra.der;
+                        }
                         return kCannedDer;
                     })
                     .withInputParamNames("reader", "certId")
@@ -104,6 +114,7 @@ public:
                     .implementedAs([this](sdbus::ObjectPath, std::vector<std::uint8_t> key)
                                        -> std::tuple<std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
                         servedKey(key);
+                        ++m_publicKeyCalls;
                         if (!m_publicKeyError.empty())
                             throw sdbus::Error{sdbus::Error::Name{m_publicKeyError}, "pubkey err"};
                         return {cannedModulus(), kCannedExponent};
@@ -134,7 +145,7 @@ public:
                     .withOutputParamNames("active"),
                 sdbus::registerMethod("EcPublicKey")
                     .implementedAs(
-                        [](sdbus::ObjectPath, std::vector<std::uint8_t> key)
+                        [this](sdbus::ObjectPath, std::vector<std::uint8_t> key)
                             -> std::tuple<std::string, std::vector<std::uint8_t>, std::vector<std::uint8_t>> {
                             servedKey(key);
                             return {"P-384", std::vector<std::uint8_t>(48, 0x11), std::vector<std::uint8_t>(48, 0x22)};
@@ -290,6 +301,15 @@ public:
         m_keyBits = bits;
         m_canDerive = canDerive;
     }
+    // What the served certificate's cert-info alone says of its key, whatever
+    // the key's record says: the family token, whether the agent derives with
+    // it and the card's per-operation PIN rule.
+    void setCertKeyFacts(std::string keyType, bool canDerive, bool alwaysAuthenticate)
+    {
+        m_certInfoKeyType = std::move(keyType);
+        m_certInfoCanDerive = canDerive;
+        m_certInfoAlwaysAuthenticate = alwaysAuthenticate;
+    }
     // Serve the certificate as not signing-capable, with a key-agreement usage.
     void serveKeyAgreementOnly()
     {
@@ -350,6 +370,33 @@ public:
     {
         return m_lastSignMechanism;
     }
+    // How many times Pkcs11_1.PublicKey has been asked.
+    [[nodiscard]] int publicKeyCalls() const
+    {
+        return m_publicKeyCalls.load();
+    }
+
+    // One more certificate on the card, listed ahead of the served one. It has
+    // the served certificate's key facts and the subject CN kOtherHolder.
+    // @p der: its DER; CertDer answers it, and its certId is "cert-" + hex.
+    // @p pairing: how it pairs with a key.
+    // @p keyIdentity: the key it names; none names no key. kKeyIdentity makes
+    // two certificates of one key, described once; any other identity gets a
+    // record of its own.
+    // @p keyId: its cert-info keyId.
+    // Set before the event loop starts.
+    void addCertificate(std::vector<std::uint8_t> der, LibreSCRS::Agent::CertPairing pairing,
+                        std::optional<std::vector<std::uint8_t>> keyIdentity, std::vector<std::uint8_t> keyId)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string certId = "cert-";
+        for (const std::uint8_t b : der) {
+            certId += kHex[b >> 4];
+            certId += kHex[b & 0x0F];
+        }
+        m_extraCerts.push_back(ExtraCert{std::move(certId), std::move(der), pairing,
+                                         keyIdentity.value_or(std::vector<std::uint8_t>{}), std::move(keyId)});
+    }
 
 private:
     // The agent's order: the result is kept and the op marked complete, then
@@ -371,15 +418,37 @@ private:
                           std::vector<std::string>{},
                           std::vector<std::string>{},
                           std::uint32_t{255},
-                          m_alwaysAuthenticate,
+                          m_certInfoAlwaysAuthenticate.value_or(m_alwaysAuthenticate),
                           m_keyId,
-                          m_keyType,
+                          m_certInfoKeyType.value_or(m_keyType),
                           m_keyBits,
-                          m_canDerive,
+                          m_certInfoCanDerive.value_or(m_canDerive),
                           std::string{"proven"},
                           kKeyIdentity};
         std::vector<CertResultEntry> certs;
         std::vector<KeyRecordWire> keys;
+        std::vector<std::vector<std::uint8_t>> described; // the agent describes each key once
+        CertFieldGroups otherFields;
+        otherFields["subject"]["cn"] = sdbus::Struct{std::string{"label.subject.cn"}, std::string{"CN"},
+                                                     sdbus::Variant{std::string{kOtherHolder}}};
+        for (const auto& extra : m_extraCerts) {
+            const bool offers = LibreSCRS::Agent::offersKey(extra.pairing);
+            certs.push_back(CertResultEntry{extra.certId, m_signingCapable, otherFields, m_keyUsageBits,
+                                            std::vector<std::string>{}, std::vector<std::string>{}, std::uint32_t{255},
+                                            m_alwaysAuthenticate, extra.keyId, m_keyType, m_keyBits, m_canDerive,
+                                            std::string{LibreSCRS::Agent::certPairingToken(extra.pairing)},
+                                            offers ? extra.keyIdentity : std::vector<std::uint8_t>{}});
+            if (extra.keyIdentity.empty() || extra.keyIdentity == kKeyIdentity ||
+                std::ranges::find(described, extra.keyIdentity) != described.end())
+                continue;
+            described.push_back(extra.keyIdentity);
+            // An added certificate's own key always has a record, whatever is
+            // served for the served certificate.
+            KeyRecordWire record = keyRecord();
+            record["key_identity"] = sdbus::Variant{extra.keyIdentity};
+            record["card_id"] = sdbus::Variant{extra.keyId};
+            keys.push_back(std::move(record));
+        }
         if (!m_noCertificate) {
             certs.push_back(e);
             keys.push_back(keyRecord());
@@ -419,12 +488,26 @@ private:
                 {"card_id", sdbus::Variant{std::vector<std::uint8_t>{0x0C}}}};
     }
 
-    // A key method names the served key or none the agent knows.
-    static void servedKey(const std::vector<std::uint8_t>& key)
+    // A key method names a key a served certificate offers, or none the agent knows.
+    void servedKey(const std::vector<std::uint8_t>& key) const
     {
-        if (key != kKeyIdentity)
-            throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.KeyNotFound"}, "no such key"};
+        if (key == kKeyIdentity)
+            return;
+        for (const auto& extra : m_extraCerts) {
+            if (LibreSCRS::Agent::offersKey(extra.pairing) && extra.keyIdentity == key)
+                return;
+        }
+        throw sdbus::Error{sdbus::Error::Name{"org.librescrs.Agent.Error.KeyNotFound"}, "no such key"};
     }
+
+    struct ExtraCert
+    {
+        std::string certId;
+        std::vector<std::uint8_t> der;
+        LibreSCRS::Agent::CertPairing pairing;
+        std::vector<std::uint8_t> keyIdentity; // empty: names no key
+        std::vector<std::uint8_t> keyId;
+    };
 
     std::unique_ptr<sdbus::IObject> m_root;
     std::unique_ptr<sdbus::IObject> m_reader;
@@ -442,6 +525,11 @@ private:
     std::string m_keyType{"RSA"};
     std::uint32_t m_keyBits{2048};
     bool m_canDerive{false};
+    // cert-info's own word, when it differs from the key's record.
+    std::optional<std::string> m_certInfoKeyType;
+    std::optional<bool> m_certInfoCanDerive;
+    std::optional<bool> m_certInfoAlwaysAuthenticate;
+    std::atomic<int> m_publicKeyCalls{0};
     std::string m_deriveError;
     std::string m_signError;
     std::string m_decryptError;
@@ -457,6 +545,7 @@ private:
     bool m_completed = false;
     std::vector<CertResultEntry> m_lastResult;
     std::vector<KeyRecordWire> m_lastKeys;
+    std::vector<ExtraCert> m_extraCerts;
 };
 
 // Stand up the fake on a private session bus and claim the agent's well-known

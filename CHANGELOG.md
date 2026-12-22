@@ -239,6 +239,20 @@ and its secure PIN/CAN entry prompter, plus a client PKCS#11 module.
 
 ### Changed
 
+- **The PKCS#11 module lists every certificate on the card.** A certificate
+  whose key the module cannot serve -- a CA certificate, which offers no key,
+  one the agent could not match to a key, an RSA-PSS key, a key of no known
+  size -- used to be left out. It is now a `CKO_CERTIFICATE` on its own, with
+  no private key, and it does not name the token. Two certificates of one key
+  give one key pair, which may do what either certificate lets it. An
+  application that signs through NSS now finds the issuing CA certificate on
+  the token, so the signature's CMS carries the signer's certificate and its
+  CA's where it carried the signer's alone.
+- **The PKCS#11 module takes a key's rules from the key itself.** Whether the
+  agent derives with a key (ECDH) and whether the card asks for the PIN before
+  every use of it now come from the agent's record of the key, not from the
+  entry of the certificate that names it, so two certificates of one key can
+  no longer disagree about them.
 - **A card is on the bus as soon as it is present.** The agent exports its
   `Card1` object the moment the card is inserted, with the new property
   `Resolution = "resolving"`, while it is still finding out which plugin
@@ -310,6 +324,32 @@ and its secure PIN/CAN entry prompter, plus a client PKCS#11 module.
   times in a row.
 
 ### Fixed
+
+- **A PKCS#11 object handle stays with its object, and is never given to
+  another.** A handle was the object's place in the card's listing, so the
+  same card listed in another order, or another card in the same reader, gave
+  a handle an application held to a different object. A handle now names one
+  object for as long as its token stays in the reader, across `C_Finalize`
+  and `C_Initialize` too; a token that names no serial gets new handles on
+  every refresh.
+
+- **Taking a card out closes its PKCS#11 sessions.** Every call on such a
+  session answers `CKR_SESSION_HANDLE_INVALID` from then on, as PKCS#11 has
+  it for a removed token; so does another card seated in its place. Before, a
+  session outlived its card and went on with the next one, so an application
+  that keeps a session across a card change now has to open a new one.
+
+- **No `CKA_ID` names two things an application would pair.** A loader such
+  as NSS pairs a certificate with a key by `CKA_ID`. Two keys a card gives
+  one iD of its own now get one the agent computes from each public key, and
+  the PKCS#11 module exposes no two keys under one `CKA_ID`, and no
+  certificate without a key under a key's `CKA_ID`.
+
+- **A per-operation PIN confirmation no longer drops the PIN confirmations of
+  the login.** `C_Login(CKU_CONTEXT_SPECIFIC)` asked the agent for a new
+  lease each time, so signing with the signing key cost the confirmation of
+  the user PIN. While the agent still holds the lease it is now kept; the
+  agent still asks the PIN for every use of a key whose card requires it.
 
 - **The PKCS#11 module no longer crashes an application when it exits, and
   finds the certificate it is asked for.** Listing certificates or signing with
