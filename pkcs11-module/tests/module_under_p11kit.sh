@@ -16,6 +16,19 @@ MODULE="$2"
 DECLARATION="$3"
 PROXY="${4:-}"
 
+# p11-kit reads no user declarations at all for root (measured on 0.26.6), and
+# the declaration is what this test asserts. As root (a CI container), run the
+# whole test again as nobody, on its own isolated bus.
+if [[ "$(id -u)" -eq 0 ]]; then
+    if ! command -v setpriv >/dev/null 2>&1; then
+        echo "running as root without setpriv; p11-kit reads no user declarations for root; skipping" >&2
+        exit 77
+    fi
+    BUS_CONF="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../ci" && pwd)/dbus-session-isolated.conf"
+    exec env HOME=/tmp setpriv --reuid=nobody --regid=nobody --clear-groups \
+        dbus-run-session --config-file="${BUS_CONF}" -- bash "${BASH_SOURCE[0]}" "$@"
+fi
+
 for tool in p11-kit pkcs11-tool; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "${tool} not found; skipping the p11-kit run" >&2
