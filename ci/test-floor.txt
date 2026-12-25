@@ -20,9 +20,9 @@ Certificates1XmlCodegenTest 1
 Config1PropertyKeyMirrorTest 2
 Config1Test 6
 ConfigPathsTest 8
-CredentialsDbusTest 26
+CredentialsDbusTest 27
 CscaImportDbusTest 28
-DBusAgentClientContractTest 33
+DBusAgentClientContractTest 34
 DBusAgentClientTest 59
 DBusServiceTest 24
 E2eToolsLogicTest 20

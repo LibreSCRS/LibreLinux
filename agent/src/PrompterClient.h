@@ -17,10 +17,11 @@ public:
     // Interactive prompts are answered at HUMAN speed (reading the MRZ off a
     // lifted passport, calendar entry, careful PIN typing), so the request
     // calls carry this explicit budget instead of the D-Bus default method
-    // timeout (~25 s), which aborted real entries mid-typing. Far beyond any
-    // legitimate entry, still bounded so a wedged prompter cannot hold an
-    // agent worker forever; teardown stays event-driven (CancelCurrent).
-    static constexpr std::chrono::minutes kDefaultInteractiveBudget{10};
+    // timeout (~25 s), which aborted real entries mid-typing. Longer than the
+    // longest chain of prompts one operation can ask, still bounded so a wedged
+    // prompter cannot hold an agent worker forever; teardown stays event-driven
+    // (CancelCurrent).
+    static constexpr std::chrono::minutes kDefaultInteractiveBudget{15};
 
     // Owns NO connection: every call opens its own and closes it on return.
     // sd-bus connections are thread-aware but not thread-safe, and a blocking

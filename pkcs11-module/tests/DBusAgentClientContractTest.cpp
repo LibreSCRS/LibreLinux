@@ -205,10 +205,18 @@ struct BusContractTraits
         return make([](F::FakeAgent& fake) { fake.setKeyUsageBits(kDigitalSignature); });
     }
 
-    // A card that asks for its CAN before reading hashes on the card.
-    static std::unique_ptr<Harness> servingHashOnCardRsaCert()
+    // The same RSA key on a card that asks for its CAN before reading.
+    static std::unique_ptr<Harness> servingRsaCertBehindTheCan()
     {
         return make([](F::FakeAgent& fake) { fake.setKeyUsageBits(kKeyEncipherment); }, "Can");
+    }
+
+    static std::unique_ptr<Harness> servingRsaCertThatDoesNotDecipher()
+    {
+        return make([](F::FakeAgent& fake) {
+            fake.setKeyUsageBits(kKeyEncipherment);
+            fake.serveKeyThatDoesNotDecipher();
+        });
     }
 
     static std::unique_ptr<Harness> refusingDerive(Refusal r)

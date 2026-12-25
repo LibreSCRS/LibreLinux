@@ -226,15 +226,17 @@ TEST(PrompterClientInteractiveBudget, BudgetExpiryDismissesTheOrphanedPrompt)
     serverConn->leaveEventLoop();
 }
 
-// The chain budget this host is built against: MRZ then a PIN change, the
-// longest chain the agent can run. Pinned beside the call budget it bounds, so
-// a change of the agent library's number is a reviewed change here too.
+// The chain budget this host is built against: MRZ, an unblock (code and new
+// PIN), a change of a transport PIN, then the PIN of the signature: the longest
+// chain the agent can run. Pinned beside the call budget it bounds, so a change
+// of the agent library's number is a reviewed change here too.
 TEST(PrompterClientInteractiveBudget, TheChainBudgetFollowsTheAgentLibrary)
 {
     using LibreSCRS::Agent::Operations::deadlineFor;
     using LibreSCRS::Agent::Operations::kMaxSequentialPromptBudget;
     using LibreSCRS::Agent::Operations::PromptKind;
-    EXPECT_EQ(kMaxSequentialPromptBudget, std::chrono::milliseconds{480'000});
-    EXPECT_EQ(kMaxSequentialPromptBudget, deadlineFor(PromptKind::Mrz) + deadlineFor(PromptKind::ChangePin));
+    EXPECT_EQ(kMaxSequentialPromptBudget, std::chrono::milliseconds{720'000});
+    EXPECT_EQ(kMaxSequentialPromptBudget,
+              deadlineFor(PromptKind::Mrz) + 2 * deadlineFor(PromptKind::ChangePin) + deadlineFor(PromptKind::Pin));
     EXPECT_LT(kMaxSequentialPromptBudget, PrompterClient::kDefaultInteractiveBudget);
 }

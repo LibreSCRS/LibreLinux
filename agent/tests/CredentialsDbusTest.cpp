@@ -807,7 +807,8 @@ TEST(CredentialsDbus, ListCredentialsReturnsRecordsWithWireKeys)
 // unblocks it -- only when there is one.
 TEST(CredentialsDbus, RecordCarriesProtectsAndUnblockedBy)
 {
-    Harness h("Protects", kPinMgmtBit, false, false, KeyCardPlugin::State{.withUnblockingCode = true});
+    Harness h("Protects", kPinMgmtBit, false, false,
+              KeyCardPlugin::State{.pinState = LibreSCRS::Plugin::PinState::Blocked, .withUnblockingCode = true});
     const auto records = listCredentials(h);
     ASSERT_TRUE(records);
     ASSERT_EQ(records->size(), 2u);
@@ -825,6 +826,18 @@ TEST(CredentialsDbus, RecordCarriesProtectsAndUnblockedBy)
     ASSERT_TRUE(code->count("protects")) << "protects is always present, empty for a PIN that guards no key";
     EXPECT_TRUE(code->at("protects").get<std::vector<std::vector<std::uint8_t>>>().empty());
     EXPECT_FALSE(code->count("unblocked_by")) << "nothing unblocks the unblocking code";
+}
+
+// A PIN in use has nothing to unblock: no unblock is offered, and no code named.
+TEST(CredentialsDbus, APinThatIsNotBlockedNamesNoUnblockingCode)
+{
+    Harness h("NotBlocked", kPinMgmtBit, false, false, KeyCardPlugin::State{.withUnblockingCode = true});
+    const auto records = listCredentials(h);
+    ASSERT_TRUE(records);
+    const auto* pin = recordNamed(*records, pinWireId());
+    ASSERT_NE(pin, nullptr);
+    EXPECT_FALSE(pin->at("unblockable").get<bool>());
+    EXPECT_FALSE(pin->count("unblocked_by"));
 }
 
 // What a key waits for is the key's to say, in the certificate read's key

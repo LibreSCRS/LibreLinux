@@ -287,6 +287,21 @@ and its secure PIN/CAN entry prompter, plus a client PKCS#11 module.
   `Pkcs11_1.Derive` are new; input refused before any PIN prompt is
   `Error.InvalidRequest`.
 
+- **A PIN is managed and a key is used the same on both reader interfaces.**
+  Over a contactless reader the agent now lists the state of a PIN and unblocks
+  it, activates a transport PIN and a key, and offers those steps before a
+  signature, as it does over a contact reader. The unblock is offered only for a
+  PIN that is blocked and that its unblocking code can still unblock.
+
+- **An RSA key offers the same mechanisms however its card is read.** The
+  PKCS#11 module offers `CKM_RSA_PKCS` and `CKM_SHA256_RSA_PKCS` for every RSA
+  key that signs, and decryption for one whose record says the card deciphers
+  with it (`can_decipher`) and whose certificate allows it by its key usage,
+  also on a card that asks for its CAN.
+
+- **A prompt is waited for 15 minutes (it was 10)**, longer than the longest
+  chain of dialogs one request can ask, which is now 12 minutes.
+
 - The PKCS#11 module reports `CKA_ALWAYS_AUTHENTICATE` per key from the
   card; the agent's `Certificates1` result carries the card's per-operation
   consent rule as a trailing boolean.

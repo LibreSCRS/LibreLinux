@@ -374,7 +374,6 @@ SignFlow::Result signThroughFlow(CardSessionHolder& holder, const std::string& r
         .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
         .mayManageCredentials = [] { return false; },
         .cardChanged = [] {},
-        .listing = [] { return std::optional<CredentialSnapshot>{}; },
     };
     return SignFlow{std::move(deps)}.run();
 }

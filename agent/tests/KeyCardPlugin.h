@@ -209,7 +209,7 @@ protected:
         pin.state = state.pinState;
         pin.canChange = state.pinCanChange;
         pin.activatable = state.pinActivatable;
-        pin.retriesLeft = 3;
+        pin.retriesLeft = state.pinState == LibreSCRS::Plugin::PinState::Blocked ? 0 : 3;
         pin.retriesMax = 3;
         pin.minLength = 4;
         pin.maxLength = 8;

@@ -46,8 +46,8 @@ on-card inside the agent.
   `librescrs-agent` (`systemctl --user status librescrs-agent`) and a prompter,
   plus PC/SC (`systemctl status pcscd`) and a reader.
 - A card. **PKS** (Serbian qualified-signature card, contact, PIN) signs +
-  decrypts (DigestInfo `CKM_RSA_PKCS`). **NAM** (ID card over PACE) signs on-card
-  (`CKM_SHA256_RSA_PKCS`, hash-on-card); decrypt is not supported — see §6.
+  decrypts (DigestInfo `CKM_RSA_PKCS`). **NAM** (ID card over PACE) signs the
+  whole message (`CKM_SHA256_RSA_PKCS`) — see §6.
 
 ## 1. Install + register the module with p11-kit
 
@@ -152,17 +152,22 @@ ssh -I /usr/lib/pkcs11/librescrs-pkcs11-agent.so user@host
 idle past the lease idle-timeout, then trigger another op (e.g. a new session) —
 confirm it **re-logins** (re-prompts) rather than hard-failing.
 
-## 6. NAM — hash-on-card signing, decrypt gated
+## 6. NAM — an RSA key behind PACE
 
-A **NAM** (ID-card-over-PACE, IAS-ECC SSCD) token signs on-card: `pkcs11-tool -T`
-shows the token advertising **`CKM_SHA256_RSA_PKCS`** (sign-only — the card
-computes the SHA-256 digest from the raw message), and its private key carries
-`CKA_SIGN`. The DigestInfo `CKM_RSA_PKCS` mechanism is **not** advertised for NAM
-(a hash-on-card card never receives a caller-built DigestInfo).
+What a token offers follows from its keys, never from how the card is read: PACE
+opens the channel to the card and says nothing of the key. `pkcs11-tool -M` shows
+**both** `CKM_RSA_PKCS` (the caller's complete block) and `CKM_SHA256_RSA_PKCS`
+(the message, hashed on the way to the card) for every slot with an RSA key that
+signs, on a contact and on a contactless reader alike.
 
-Decrypt remains gated: NAM carries neither a decrypt mechanism nor `CKA_DECRYPT`,
-and `C_DecryptInit` returns `CKR_MECHANISM_INVALID`. On-card decrypt would need
-MSE-CT / PSO-DECIPHER over SM, which is not implemented for this family.
+Which of the two forms a card takes is known only to the card. A **NAM** (IAS-ECC
+SSCD) takes the message: `CKM_SHA256_RSA_PKCS` signs, and `CKM_RSA_PKCS` is
+refused by the card, **after** the PIN prompt. Use the message form for it.
+
+`CKA_DECRYPT` follows the key's own record and the certificate's key usage: a key
+whose card does not decipher with it, or whose certificate has neither
+`keyEncipherment` nor `dataEncipherment`, carries no `CKA_DECRYPT`, and
+`C_DecryptInit` refuses it before any PIN.
 
 As always, the agent prompter is the only PIN sink
 (`CKF_PROTECTED_AUTHENTICATION_PATH`): never feed a placeholder PIN through the
@@ -172,8 +177,7 @@ module — a wrong signing PIN risks an irreversible NAM lockout.
 
 The module offers `CKM_RSA_PKCS_PSS` on a token that holds an RSA key the agent
 signs RSASSA-PSS with. Which keys those are is the agent's answer, taken from
-the last read of the card; a card that hashes the message itself (a card that
-asks for its CAN, the NAM section above) has none. The input is always a
+the last read of the card, however that card is read. The input is always a
 **digest the caller computed**; the combined mechanisms that hash the message
 (`CKM_SHA256_RSA_PKCS_PSS` and its siblings) are not offered.
 

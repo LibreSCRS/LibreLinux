@@ -74,6 +74,7 @@ struct KeyRecordFacts
     LibreSCRS::Agent::KeyIdentityBytes identity{};
     bool activationPending = false;
     bool activatable = false;
+    bool canDecipher = false;
     bool canSignPss = false;
     bool canDerive = false;
     bool alwaysAuthenticate = false;
@@ -137,6 +138,7 @@ std::optional<KeyRecordFacts> keyRecordFacts(const KeyRecordWire& record)
     return KeyRecordFacts{.identity = *identity,
                           .activationPending = recordEntry<bool>(record, "activation_pending"),
                           .activatable = recordEntry<bool>(record, "activatable"),
+                          .canDecipher = recordEntry<bool>(record, "can_decipher"),
                           .canSignPss = recordEntry<bool>(record, "can_sign_pss"),
                           .canDerive = recordEntry<bool>(record, "can_derive"),
                           .alwaysAuthenticate = recordEntry<bool>(record, "always_authenticate")};
@@ -190,6 +192,7 @@ std::optional<std::vector<NeutralCert>> neutralCertsFrom(const std::vector<CertR
                 cert.key = NeutralKey{.identity = it->second.identity,
                                       .activationPending = it->second.activationPending,
                                       .activatable = it->second.activatable,
+                                      .canDecipher = it->second.canDecipher,
                                       .canSignPss = it->second.canSignPss,
                                       .canDerive = it->second.canDerive,
                                       .alwaysAuthenticate = it->second.alwaysAuthenticate};
@@ -553,8 +556,9 @@ AgentSnapshot DBusAgentClient::enumerate(std::uint64_t listingNumber, bool& comp
         }
 
         if (reader.hasCard && haveCardPath) {
-            // PreReadAuthMethod tells the two signing families apart; what the
-            // module may do with each key is decided once, by certEntryFrom().
+            // PreReadAuthMethod names the secret the card asks for before it is
+            // read. It says whether the agent runs keys on that card, never what
+            // a key does: certEntryFrom() takes that from the key's record.
             // Resolution says whether it means anything yet: absent (an agent
             // that predates it) is resolved.
             std::string preRead = "None";

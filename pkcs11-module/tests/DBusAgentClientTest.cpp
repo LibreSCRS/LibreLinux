@@ -983,23 +983,27 @@ TEST(DBusAgentClient, SnapshotDemarshalsSubjectCnLabel)
     EXPECT_EQ(snap.readers[0].certs[0].label, "Pera Perić");
 }
 
-TEST(DBusAgentClient, SnapshotCanCardSignsHashOnCardDecryptGated)
+// What a key may do is its record's. A card that asks for its CAN offers the
+// same key the same way: the CAN opens the channel and says nothing of the key.
+TEST(DBusAgentClient, TheKeyRecordDecidesWhatAKeyDoesNotTheCardsReadingSecret)
 {
-    // A Can (NAM / IAS-ECC SSCD) card: the agent drives the eSign PIN
-    // through the pkcs15 plugin and the card hashes on-card, so the snapshot
-    // reports canSign=true AND signsHashOnCard=true (-> ObjectModel advertises
-    // CKM_SHA256_RSA_PKCS). canDecrypt stays false — the pkcs15 plugin has no
-    // decipher primitive, so advertising decrypt would be advertise-and-fail.
-    BusFixture bus(true, "Can");
+    for (const std::string method : {"None", "Can"}) {
+        SCOPED_TRACE(method);
+        BusFixture bus(true, method);
+        DBusAgentClient client;
+        auto snap = client.snapshot();
+        ASSERT_EQ(snap.readers.size(), 1u);
+        ASSERT_EQ(snap.readers[0].certs.size(), 1u);
+        EXPECT_TRUE(snap.readers[0].certs[0].canSign);
+        EXPECT_TRUE(snap.readers[0].certs[0].canDecrypt);
+    }
+    BusFixture bus(true, "None", [](FakeAgent& f) { f.setKeyRecordEntry("can_decipher", sdbus::Variant{false}); });
     DBusAgentClient client;
     auto snap = client.snapshot();
     ASSERT_EQ(snap.readers.size(), 1u);
     ASSERT_EQ(snap.readers[0].certs.size(), 1u);
-    const auto& c = snap.readers[0].certs[0];
-    EXPECT_TRUE(c.signingCapable);
-    EXPECT_TRUE(c.canSign);
-    EXPECT_TRUE(c.signsHashOnCard);
-    EXPECT_FALSE(c.canDecrypt);
+    EXPECT_TRUE(snap.readers[0].certs[0].canSign);
+    EXPECT_FALSE(snap.readers[0].certs[0].canDecrypt) << "can_decipher is false";
 }
 
 TEST(DBusAgentClient, SnapshotNoCardNoCerts)
@@ -1149,12 +1153,12 @@ TEST(DBusAgentClient, ACardTheAgentHasNoCertificatesForIsNotAskedForAgain)
 }
 
 // A card the agent is still recognising is not read: its PreReadAuthMethod
-// means nothing yet, so a key built from it could claim a decryption the card
-// will not do. The slot shows no key and the next query asks again; once the
+// means nothing yet, so a key built from it could be offered, or withheld,
+// wrongly. The slot shows no key and the next query asks again; once the
 // card is resolved, its key is built from the card's own method.
 TEST(DBusAgentClient, AResolvingCardIsAskedAgainAndPublishesNoKey)
 {
-    BusFixture bus(true, "None", {}, std::string{"resolving"});
+    BusFixture bus(true, "Mrz", {}, std::string{"resolving"});
     DBusAgentClient client;
     auto first = client.snapshot();
     ASSERT_EQ(first.readers.size(), 1u);
@@ -1169,8 +1173,7 @@ TEST(DBusAgentClient, AResolvingCardIsAskedAgainAndPublishesNoKey)
     EXPECT_GT(bus.fake->listings(), listingsAfterFirst) << "a snapshot with a resolving card is not kept";
     ASSERT_EQ(second.readers.size(), 1u);
     ASSERT_EQ(second.readers[0].certs.size(), 1u);
-    EXPECT_TRUE(second.readers[0].certs[0].canSign);
-    EXPECT_FALSE(second.readers[0].certs[0].canDecrypt) << "the key follows the resolved Can, not the earlier value";
+    EXPECT_TRUE(second.readers[0].certs[0].canSign) << "the key follows the resolved Can, not the earlier Mrz";
     EXPECT_EQ(bus.fake->readCalls(), 1);
 }
 

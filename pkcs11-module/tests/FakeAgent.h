@@ -282,6 +282,11 @@ public:
     {
         m_noCertificate = true;
     }
+    // The key record says the card does not decipher with the served key.
+    void serveKeyThatDoesNotDecipher()
+    {
+        m_deciphers = false;
+    }
     void setAlwaysAuthenticate(bool on)
     {
         m_alwaysAuthenticate = on;
@@ -477,7 +482,7 @@ private:
                 {"key_type", sdbus::Variant{m_keyType}},
                 {"key_bits", sdbus::Variant{m_keyBits}},
                 {"can_sign", sdbus::Variant{m_signingCapable}},
-                {"can_decipher", sdbus::Variant{!ec}},
+                {"can_decipher", sdbus::Variant{m_deciphers && !ec}},
                 {"can_derive", sdbus::Variant{m_canDerive}},
                 {"can_sign_pss", sdbus::Variant{m_signsRsaPss}},
                 {"always_authenticate", sdbus::Variant{m_alwaysAuthenticate}},
@@ -519,6 +524,7 @@ private:
     bool m_noCertificate = false;
     bool m_alwaysAuthenticate = false;
     bool m_signsRsaPss = false;
+    bool m_deciphers = true;
     bool m_signingCapable = true;
     std::uint32_t m_keyUsageBits = 0x0C; // keyEncipherment | dataEncipherment
     std::vector<std::uint8_t> m_keyId{0x01};
