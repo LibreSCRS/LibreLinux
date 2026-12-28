@@ -445,8 +445,9 @@ TEST(CardObjectOperations, SignAdmitsLongTermLevelsAtTheScopeGate)
     // The long-term family is now produced by the LM (TL chain completion +
     // revocation, failing closed when unavailable), so the scope gate admits it
     // and mints an Operation rather than rejecting at method entry. The LM-side
-    // ChainIncomplete / RevocationFetchFailed outcomes surface on the Operation,
-    // not as a method-entry UnsupportedSignatureParameter.
+    // ChainIncomplete / RevocationUnavailable / TsaRevocationUnavailable outcomes
+    // surface on the Operation, not as a method-entry
+    // UnsupportedSignatureParameter.
     for (const char* level : {"b-lt", "b-lta"}) {
         const int fd = makeInputMemfd(std::string_view{"\x30\x82\x01\x00", 4});
         ASSERT_GE(fd, 0);

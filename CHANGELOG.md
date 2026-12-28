@@ -7,6 +7,13 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **A refused B-LT or B-LTA signature says why.** `Operation1.Finished` ends
+  with `RevocationUnavailable` (22) when the signer's certificate is revoked or
+  its status could not be obtained, `TsaRevocationUnavailable` (23) when the
+  same holds for the time-stamping service, and `ChainIncomplete` (14) when no
+  Trusted List that could be loaded names the signer's issuer, instead of
+  `SigningEngineError`.
+
 - **The PIN prompt names a qualified electronic signature.** A signature with
   a key whose certificate is qualified for electronic signatures reads
   "Qualified electronic signature" (Serbian Cyrillic and Latin translated)

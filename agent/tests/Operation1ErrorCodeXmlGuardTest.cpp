@@ -89,6 +89,10 @@ constexpr const char* wireNameFor(ErrorCode code) noexcept
         return "EntryExpired";
     case ErrorCode::KeyNotActive:
         return "KeyNotActive";
+    case ErrorCode::RevocationUnavailable:
+        return "RevocationUnavailable";
+    case ErrorCode::TsaRevocationUnavailable:
+        return "TsaRevocationUnavailable";
     }
     return nullptr; // not a taxonomy value (used to probe past the end)
 }
